@@ -187,3 +187,9 @@ Codex, Pi, Claude Code, or OpenCode model run.
 `cargo test --locked` uses real SDK connections over deterministic Tokio byte
 streams for the fault tests. `demo.sh` is the separate real-socket acceptance
 test for an environment that permits AF_UNIX.
+
+## License and citation
+
+ACP2ACP is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+Suggested citation: Scott Glover, [ACP2ACP](https://github.com/scottgl9/ACP2ACP) (2026).

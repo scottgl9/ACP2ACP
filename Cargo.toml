@@ -3,6 +3,8 @@ name = "acp2acp"
 version = "0.1.0"
 edition = "2024"
 description = "Opt-in local ACP peer messaging prototype"
+license = "Apache-2.0"
+authors = ["Scott Glover <scottgl@gmail.com>"]
 publish = false
 
 [lib]
