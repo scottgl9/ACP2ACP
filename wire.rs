@@ -17,6 +17,7 @@ use tokio::{
 const EXT: &str = "soulsteads.team";
 const SEND: &str = "_soulsteads/team/send";
 const DELIVER: &str = "_soulsteads/team/deliver";
+const READY: &str = "_soulsteads/team/ready";
 const LIST: &str = "_soulsteads/team/list";
 const MAX_LINE: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(6);
@@ -153,7 +154,7 @@ impl Router {
                     let answer=responder.respond_with_result(result);
                     if ok {n.notify_one();}
                     return answer;
-                } else if req.method==SEND || req.method==LIST {
+                } else if req.method==SEND || req.method==LIST || req.method==READY {
                     let router=router.clone();
                     let auth=s.lock().ok().and_then(|state|match &*state {
                         Login::Team{id,hash,..}=>Some((id.clone(),hash.clone())), _=>None,
@@ -163,6 +164,12 @@ impl Router {
                         let p=Policy::load(&router.policy).map_err(|_|denied())?;
                         if !p.authenticated(&id,&hash) {return Err(denied());}
                         if req.method==LIST {return Ok(json!({"agents":p.directory(&id)}));}
+                        if req.method==READY {
+                            let sender=req.params["sender"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
+                            let key=req.params["id"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
+                            let ready=router.outbox.ready_for(&id,sender,key,store::now()).map_err(handling)?;
+                            return Ok(json!({"ready":ready}));
+                        }
                         let m=serde_json::from_value(req.params).map_err(|_|invalid())?;
                         let r=router.outbox.admit(&p,&id,m,store::now()).map_err(handling)?;
                         Ok(json!(r))
@@ -314,6 +321,12 @@ impl Peer {
         Ok(serde_json::from_value(
             self.request(LIST, json!({})).await?["agents"].clone(),
         )?)
+    }
+    pub async fn ready(&self, d: &Delivery) -> Result<bool> {
+        Ok(self
+            .request(READY, json!({"sender":d.sender,"id":d.message.message_id}))
+            .await?["ready"]
+            == true)
     }
     pub async fn wait_closed(&self) {
         self.cx.incoming_closed().await;

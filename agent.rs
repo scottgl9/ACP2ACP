@@ -1,0 +1,186 @@
+//! Explicitly started profile runner. A peer message is not a human authorization.
+use acp2acp::{
+    store::{self, Delivery, Inbox},
+    team_mcp,
+    wire::Peer,
+    worker,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::net::UnixStream;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    harness: String,
+    command: PathBuf,
+    #[serde(default)]
+    args: Vec<OsString>,
+    #[serde(default)]
+    forward_env: Vec<String>,
+    workspace: PathBuf,
+}
+
+impl Profile {
+    fn load(path: &Path) -> Result<Self> {
+        let p: Self =
+            serde_json::from_str(&super::read_bounded(std::fs::File::open(path)?, 32_768)?)?;
+        ensure!(
+            matches!(
+                p.harness.as_str(),
+                "pi" | "opencode" | "codex" | "claude-code"
+            ),
+            "unknown harness profile"
+        );
+        ensure!(
+            p.command.is_absolute() && p.command.is_file(),
+            "profile must name an installed ACP executable by absolute path"
+        );
+        ensure!(p.workspace.is_absolute(), "workspace must be absolute");
+        ensure!(
+            p.args.len() <= 24
+                && p.forward_env.len() <= 16
+                && p.forward_env.iter().all(|k| !k.is_empty()
+                    && k.len() <= 64
+                    && k.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')),
+            "invalid profile arguments or environment names"
+        );
+        super::private_dir(&p.workspace)?;
+        Ok(p)
+    }
+}
+
+async fn connect(socket: &str, id: &str, token: &Path, inbox: Option<Inbox>) -> Result<Peer> {
+    let secret = super::secret(token)?;
+    Peer::connect(
+        UnixStream::connect(socket).await?,
+        Some((id, &secret)),
+        inbox,
+    )
+    .await
+}
+
+fn tool_config(socket: &str, id: &str, token: &Path, inbox: &Path, d: &Delivery) -> Result<Value> {
+    let bin = std::env::current_exe()?;
+    Ok(json!([{"type":"stdio","name":"acp2acp_team","command":bin,
+        "args":["team-tool",socket,id,token.to_str().context("non-UTF-8 credential path")?,
+             inbox.to_str().context("non-UTF-8 inbox path")?,d.sender,d.message.message_id],
+        "env":[]}]))
+}
+
+/// Starts one explicit peer runner. A model may queue bounded delegated text
+/// but cannot wait synchronously for another model while holding the turn.
+pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Path) -> Result<()> {
+    let profile = Profile::load(profile)?;
+    ensure!(
+        Path::new(socket).is_absolute() && token.is_absolute() && dir.is_absolute(),
+        "use absolute socket, token, and inbox paths for an agent profile"
+    );
+    super::private_dir(dir)?;
+    super::secret(token)?;
+    let inbox = Inbox::open(dir.join("inbox.sqlite3"), id)?;
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        let peer = tokio::select! {
+            r=&mut interrupt=>{r?;break;},
+            _=stop.recv()=>break,
+            p=connect(socket,id,token,Some(inbox.clone()))=>p,
+        };
+        let Ok(peer) = peer else {
+            tokio::select! {r=&mut interrupt=>{r?;break;},_=stop.recv()=>break,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+            continue;
+        };
+        eprintln!("ACP peer ready: {}", profile.harness);
+        loop {
+            // Publish committed results before claiming any new work. Duplicate
+            // attempts use the same bytes and ID; no native prompt is replayed.
+            for work in inbox.work()? {
+                if work.status == "ready"
+                    && let Some(reply) = work.reply
+                    && reply.expires_at > store::now()
+                    && peer.send(&reply).await.is_ok()
+                {
+                    inbox.sent(&work.source)?;
+                }
+            }
+            let d = inbox.reserve(store::now())?;
+            if let Some(d) = d {
+                let outcome = async {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while !peer.ready(&d).await? {
+                        ensure!(
+                            tokio::time::Instant::now() < deadline,
+                            "router did not confirm incoming acceptance"
+                        );
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    let mcp = tool_config(socket, id, token, dir, &d)?;
+                    worker::with_profile(
+                        &profile.workspace,
+                        &profile.command,
+                        &profile.args,
+                        &d.message.text,
+                        &profile.forward_env,
+                        mcp,
+                    )
+                    .await
+                };
+                let text = tokio::select! {
+                    r=&mut interrupt=>{r?;break;},
+                    _=stop.recv()=>break,
+                    r=outcome=>r.ok(),
+                };
+                let ok = text.is_some();
+                inbox.finish(&d, text)?;
+                if !ok {
+                    eprintln!("A peer turn needs attention; no native prompt will be replayed.");
+                }
+            }
+            tokio::select! {
+                r=&mut interrupt=>{r?;return Ok(());},
+                _=stop.recv()=>return Ok(()),
+                _=peer.wait_closed()=>break,
+                _=tokio::time::sleep(Duration::from_millis(400))=>{},
+            }
+        }
+        // If termination interrupted a reserved turn, leave its durable claim.
+        if inbox.work()?.iter().any(|w| w.status == "running") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub async fn mcp(
+    socket: &str,
+    id: &str,
+    token: &Path,
+    dir: &Path,
+    sender: &str,
+    message_id: &str,
+) -> Result<()> {
+    super::private_dir(dir)?;
+    let inbox = Inbox::open(dir.join("inbox.sqlite3"), id)?;
+    let source = inbox
+        .work()?
+        .into_iter()
+        .find(|w| {
+            w.status == "running"
+                && w.source.sender == sender
+                && w.source.message.message_id == message_id
+        })
+        .context("team tools require an active reserved request")?
+        .source;
+    let peer = Arc::new(connect(socket, id, token, None).await?);
+    team_mcp::serve(team_mcp::TeamTools::new(peer, source, inbox)).await
+}

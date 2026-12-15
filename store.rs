@@ -30,10 +30,19 @@ pub struct Message {
     pub conversation_id: String,
     #[serde(default)]
     pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_from: Option<Parent>,
     pub recipient: String,
     pub kind: Kind,
     pub text: String,
     pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parent {
+    pub sender: String,
+    pub message_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +195,27 @@ impl RouterStore {
         at: u64,
     ) -> Result<u8> {
         ensure!(policy.same_team(sender, &m.recipient), "route not allowed");
+        if let Some(parent) = &m.delegated_from {
+            ensure!(
+                m.reply_to.is_none()
+                    && m.kind == Kind::Request
+                    && policy.initiates(sender, &m.recipient),
+                "route not allowed"
+            );
+            let raw:Option<String>=c.query_row(
+                "SELECT envelope FROM routed WHERE sender=?1 AND id=?2 AND recipient=?3 AND accepted=1 AND expiry>?4",
+                params![parent.sender,parent.message_id,sender,at as i64],|r|r.get(0)
+            ).optional()?;
+            let prev: Delivery = serde_json::from_str(&raw.context("return route not allowed")?)?;
+            ensure!(
+                prev.message.kind == Kind::Request
+                    && prev.hops < 4
+                    && prev.message.conversation_id == m.conversation_id
+                    && m.expires_at <= prev.message.expires_at,
+                "route not allowed"
+            );
+            return Ok(prev.hops + 1);
+        }
         match &m.reply_to {
             None => {
                 ensure!(
@@ -254,6 +284,16 @@ impl RouterStore {
             });
         }
         let hops = Self::permitted(&t, policy, sender, &m, at)?;
+        if let Some(parent) = &m.delegated_from {
+            let n: i64 = t.query_row(
+                "SELECT count(*) FROM routed WHERE sender=?1
+              AND json_extract(envelope,'$.message.delegated_from.sender')=?2
+              AND json_extract(envelope,'$.message.delegated_from.message_id')=?3",
+                params![sender, parent.sender, parent.message_id],
+                |r| r.get(0),
+            )?;
+            ensure!(n < 2, "delegation budget reached");
+        }
         let queued: i64 = t.query_row(
             "SELECT count(*) FROM routed WHERE recipient=?1 AND accepted=0",
             [&m.recipient],
@@ -299,6 +339,10 @@ impl RouterStore {
         Ok(None)
     }
 
+    pub fn ready_for(&self, recipient: &str, sender: &str, id: &str, at: u64) -> Result<bool> {
+        Ok(db(&self.0)?.query_row("SELECT EXISTS(SELECT 1 FROM routed WHERE sender=?1 AND id=?2 AND recipient=?3 AND accepted=1 AND expiry>?4)",
+           params![sender,id,recipient,at as i64],|r|r.get(0))?)
+    }
     pub fn acknowledge(&self, recipient: &str, d: &Delivery) -> Result<()> {
         db(&self.0)?.execute("UPDATE routed SET accepted=1 WHERE recipient=?1 AND sender=?2 AND id=?3 AND envelope=?4",
             params![recipient,d.sender,d.message.message_id,serde_json::to_string(d)?])?;
@@ -375,5 +419,129 @@ impl Inbox {
         s.query_map([at as i64], |r| r.get::<_, String>(0))?
             .map(|r| Ok(serde_json::from_str(&r?)?))
             .collect()
+    }
+}
+
+/// A claim is durable before execution. A crash leaves Running rather than
+/// authorizing another prompt; publishing a saved result is a separate operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkItem {
+    pub source: Delivery,
+    pub status: String,
+    pub reply: Option<Message>,
+}
+impl Inbox {
+    fn work_db(&self) -> Result<Connection> {
+        let c = db(&self.path)?;
+        c.execute_batch("CREATE TABLE IF NOT EXISTS work (
+            sender TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL,
+            source TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('running','ready','sent','attention')),
+            reply TEXT, PRIMARY KEY(sender,id)
+        );")?;
+        Ok(c)
+    }
+
+    pub fn reserve(&self, at: u64) -> Result<Option<Delivery>> {
+        let mut c = self.work_db()?;
+        let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let busy: bool = t.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work WHERE status='running')",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(!busy, "another task is running or needs recovery");
+        let size: i64 = t.query_row("SELECT count(*) FROM work", [], |r| r.get(0))?;
+        ensure!(size < MAX_RECORDS, "work ledger capacity reached");
+        let mut selection = None;
+        {
+            let mut s=t.prepare("SELECT i.envelope FROM inbox i
+                WHERE i.expiry>?1 AND NOT EXISTS(SELECT 1 FROM work w WHERE w.id=i.id AND w.sender=i.sender)
+                ORDER BY i.rowid LIMIT 4096")?;
+            for row in s.query_map([at as i64], |r| r.get::<_, String>(0))? {
+                let d: Delivery = serde_json::from_str(&row?)?;
+                if d.message.kind == Kind::Request {
+                    selection = Some(d);
+                    break;
+                }
+            }
+        }
+        if let Some(ref d) = selection {
+            t.execute(
+                "INSERT INTO work(sender,id,owner,source,status) VALUES(?1,?2,?3,?4,'running')",
+                params![
+                    d.sender,
+                    d.message.message_id,
+                    self.owner,
+                    serde_json::to_string(d)?
+                ],
+            )?;
+        }
+        t.commit()?;
+        Ok(selection)
+    }
+
+    pub fn finish(&self, d: &Delivery, text: Option<String>) -> Result<()> {
+        let (status, reply) = if let Some(text) = text {
+            ensure!(
+                !text.trim().is_empty() && text.len() <= MAX_TEXT,
+                "invalid worker result"
+            );
+            let key = serde_json::to_string(&(
+                &self.owner,
+                &d.sender,
+                &d.message.message_id,
+                &d.message.conversation_id,
+            ))?;
+            let reply = Message {
+                message_id: format!("reply-{}", &verifier(&key)[..56]),
+                conversation_id: d.message.conversation_id.clone(),
+                reply_to: Some(d.message.message_id.clone()),
+                delegated_from: None,
+                recipient: d.sender.clone(),
+                kind: Kind::Reply,
+                text,
+                expires_at: d.message.expires_at,
+            };
+            ("ready", Some(serde_json::to_string(&reply)?))
+        } else {
+            ("attention", None)
+        };
+        let updated=self.work_db()?.execute("UPDATE work SET status=?1,reply=?2 WHERE sender=?3 AND id=?4 AND owner=?5 AND status='running'",
+           params![status,reply,d.sender,d.message.message_id,self.owner])?;
+        ensure!(updated == 1, "task is not running");
+        Ok(())
+    }
+
+    pub fn work(&self) -> Result<Vec<WorkItem>> {
+        let c = self.work_db()?;
+        let mut s = c.prepare("SELECT source,status,reply FROM work ORDER BY rowid")?;
+        s.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .map(|r| {
+            let (d, status, reply) = r?;
+            Ok(WorkItem {
+                source: serde_json::from_str(&d)?,
+                status,
+                reply: reply.map(|s| serde_json::from_str(&s)).transpose()?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn is_running(&self, d: &Delivery) -> Result<bool> {
+        let c = self.work_db()?;
+        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM work WHERE sender=?1 AND id=?2 AND owner=?3 AND status='running')",
+            params![d.sender,d.message.message_id,self.owner],|r|r.get(0))?)
+    }
+
+    pub fn sent(&self, d: &Delivery) -> Result<()> {
+        self.work_db()?.execute("UPDATE work SET status='sent' WHERE sender=?1 AND id=?2 AND owner=?3 AND status='ready'",
+           params![d.sender,d.message.message_id,self.owner])?;
+        Ok(())
     }
 }

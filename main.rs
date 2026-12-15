@@ -1,8 +1,10 @@
+mod agent;
 #[cfg(not(unix))]
 compile_error!("ACP2ACP currently supports Unix only");
 use acp2acp::{
     store::{self, Inbox, Message, Policy, RouterStore},
     wire::{Peer, Router},
+    worker,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -105,7 +107,7 @@ async fn serve(dir: PathBuf) -> Result<()> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR"
+    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR\n  acp2acp work PEER INBOX_DIR\n  acp2acp run-once PEER INBOX_DIR WORKSPACE -- ABSOLUTE_HARNESS [ARGS...]\n  acp2acp publish SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp agent SOCKET PEER TOKEN_FILE INBOX_DIR PROFILE.json"
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -140,6 +142,75 @@ async fn main() -> Result<()> {
                 let m: Message = serde_json::from_str(&read_bounded(std::io::stdin(), 65_536)?)?;
                 println!("{}", serde_json::to_string(&p.send(&m).await?)?);
             }
+        }
+        ["agent", socket, id, token, dir, profile] => {
+            agent::run(
+                socket,
+                id,
+                Path::new(token),
+                Path::new(dir),
+                Path::new(profile),
+            )
+            .await?
+        }
+        ["team-tool", socket, id, token, dir, sender, mid] => {
+            agent::mcp(socket, id, Path::new(token), Path::new(dir), sender, mid).await?
+        }
+        ["work", peer, dir] => {
+            private_dir(Path::new(dir))?;
+            let i = Inbox::open(Path::new(dir).join("inbox.sqlite3"), peer)?;
+            println!("{}", serde_json::to_string_pretty(&i.work()?)?);
+        }
+        ["run-once", peer, dir, cwd, "--", command, args @ ..] => {
+            private_dir(Path::new(dir))?;
+            private_dir(Path::new(cwd))?;
+            ensure!(
+                Path::new(command).is_absolute() && Path::new(command).is_file(),
+                "select a real harness by absolute path"
+            );
+            let cwd = std::fs::canonicalize(cwd)?;
+            let i = Inbox::open(Path::new(dir).join("inbox.sqlite3"), peer)?;
+            if let Some(d) = i.reserve(store::now())? {
+                let args = args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>();
+                match worker::prompt(&cwd, Path::new(command), &args, &d.message.text).await {
+                    Ok(text) => {
+                        i.finish(&d, Some(text))?;
+                        println!("Result saved; use publish to route it.");
+                    }
+                    Err(_) => {
+                        i.finish(&d, None)?;
+                        bail!(
+                            "Harness did not complete; task marked attention, no automatic rerun."
+                        );
+                    }
+                }
+            } else {
+                println!("No pending requests.");
+            }
+        }
+        ["publish", socket, peer, token, dir] => {
+            private_dir(Path::new(dir))?;
+            let i = Inbox::open(Path::new(dir).join("inbox.sqlite3"), peer)?;
+            let t = secret(Path::new(token))?;
+            let p =
+                Peer::connect(UnixStream::connect(socket).await?, Some((peer, &t)), None).await?;
+            let mut total = 0;
+            for task in i.work()? {
+                if task.status != "ready" {
+                    continue;
+                }
+                let m = task.reply.context("missing saved reply")?;
+                if m.expires_at <= store::now() {
+                    continue;
+                }
+                let _ = p.send(&m).await?;
+                i.sent(&task.source)?;
+                total += 1;
+            }
+            println!("Queued {total} saved replies.");
         }
         ["listen", socket, peer, token, dir] => {
             private_dir(Path::new(dir))?;

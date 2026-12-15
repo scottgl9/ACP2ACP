@@ -9,7 +9,7 @@ or existing ACP harness sessions.
 allowlisted peer directory; authenticated text requests, replies and updates;
 persistent offline delivery; and receiver-side deduplication. Peer connections
 can receive while idle and send on that same link. A legacy ACP v1 initialize
-works without enabling team methods. The router does not run models or tools.
+works without enabling team methods. The router does not run models or tools. An operator can explicitly process one received request through a local ACP harness.
 
 ## Try it
 
@@ -19,6 +19,7 @@ On Linux or macOS with stable Rust and a C compiler:
 cargo test --locked
 cargo build --locked
 bash demo.sh
+bash demo-four.sh
 ```
 
 The demo uses local processes and temporary state. It needs Python 3 and
@@ -64,6 +65,90 @@ unique IDs rather than trying to reuse IDs after expiration. Inboxes contain
 plain text and the inbox command prints it; do not use shared profiles for
 secrets.
 
+## Start a Pi, OpenCode, Codex, or Claude Code peer
+
+Each peer is a separately started process. One standard ACP stdio link runs the
+configured harness. A second, bidirectional ACP link connects the peer runtime
+to the router, which authenticates and stores deliveries. The ACP client
+passes a standard stdio MCP server to the harness at session creation. The
+model can call its `list_peers` and `send_peer` tools; the sidecar forwards
+those calls to the router over ACP. The harness does **not** have to implement
+the private extension itself.
+
+Use [profiles.example.json](profiles.example.json) as a template, saving
+**one profile object** to a separate JSON file for each peer. Use absolute
+paths, separate 0700 workspaces, and isolated provider profiles. The process
+inherits only environment variable names listed under `forward_env`.
+Set `HOME` to an isolated home if the chosen adapter needs it. Select and
+authenticate the model in each disposable provider profile yourself; do not
+put provider keys in the policy or peer messages.
+
+| Harness | ACP executable |
+|---|---|
+| Pi | Soulsteads `pi-acp-rust`, backed by the installed Pi CLI. |
+| OpenCode | [`opencode acp`](https://opencode.ai/docs/cli/acp/). |
+| Codex | Soulsteads `codex-acp-rust`, backed by the installed Codex CLI. |
+| Claude Code | Soulsteads `claude-acp-rust`, backed by installed Claude Code. |
+
+The three Soulsteads adapters are available in the
+[pinned Agent Messaging source](https://github.com/soulsteads/soulsteads-agent-messaging/tree/3aab494bfc60d4317faafa3e3cf2910a4d7396bb).
+Build the named binaries from that checkout using
+`cargo build --locked --no-default-features --bin pi-acp-rust --bin codex-acp-rust --bin claude-acp-rust`.
+Install OpenCode using its own instructions. This repo does not install or
+modify a user's native agents.
+
+Add each peer ID and its allowed targets to the router policy. Start one
+process per profile from separate terminals:
+
+```bash
+acp2acp agent /path/router/router.sock reviewer /path/reviewer.key /path/inbox /path/profile.json
+```
+
+Use `send` from an allowed peer for the initial request. A running agent can
+then delegate bounded child requests to another allowed, possibly idle or
+offline peer. An automatic request requires an accepted parent hop; the
+router bounds delegation to two children per request and four levels. Replies
+and updates are written to the inbox, not used to launch another model
+automatically. The `inbox` command shows received text and `work` shows which
+requests the worker claimed and whether it saved and published a result.
+Stop these explicitly started processes to stop processing. The router
+never makes decisions about whom to contact.
+
+`demo-four.sh` starts four separate peer processes, one per profile name, with
+an offline, deterministic stand-in as the ACP harness. It verifies agent
+tool calls over MCP and peer messages over ACP from Pi-profile → OpenCode-profile
+→ Codex-profile → Claude-Code-profile. This tests the full protocol path
+without model credentials; it is not a live-provider certification. Native
+qualification requires a run with each installed adapter, separate authorized
+provider profiles, a synthetic prompt, and verification that each request
+and terminal reply is bound to its intended sender and recipient.
+
+## Run one received request through a harness
+
+Use a disposable 0700 workspace and a trusted, absolute harness executable path:
+
+```bash
+acp2acp run-once reviewer REVIEWER_INBOX_DIR WORKSPACE -- /path/to/acp-harness
+acp2acp work reviewer REVIEWER_INBOX_DIR
+acp2acp publish ROUTER_DIR/router.sock reviewer reviewer.key REVIEWER_INBOX_DIR
+```
+
+`run-once` reserves one request durably before starting the subprocess. Replies
+and updates are never automatically run. An interrupted or failed turn is not
+replayed. A successful text answer is saved under a stable reply ID; `publish`
+can be repeated without re-running the harness. Wait for the incoming request's
+router receipt to become accepted before publishing a scoped reply. This
+prototype does not yet provide an operator recovery command for an interrupted
+claim; keep the ledger for review instead of clearing it and rerunning.
+
+The harness is an independently trusted local process, not sandboxed by
+ACP2ACP. The adapter clears its environment, offers no MCP tools or client
+filesystem or terminal methods, and denies ACP permission requests. That is
+not a substitute for OS isolation: a subprocess can use its own OS permissions.
+Use isolated test data and a harness profile that can run without secrets or
+tool grants. The tests use a deterministic ACP subprocess, not an authenticated
+Codex, Pi, Claude Code, or OpenCode model run.
+
 ## Review the prototype before integrating it
 
 - **Wire:** ACP SDK 3.3.0, line-delimited ACP v1, version 1 of the
@@ -94,8 +179,8 @@ secrets.
   process is stopped before removing a stale socket. Stop the router before
   copying or retiring the database.
 - **Not yet shipped:** a Soulsteads Gateway option, model-facing MCP tools,
-  worker admission and a task ownership journal, native harness qualification,
-  or cross-host transport. Receiving a request does not execute it. Those should
+  cross-agent task reassignment, automatic continuation on replies, live model qualification,
+  or cross-host transport. Only explicitly started agent profiles execute requests. Those should
   follow this wire and persistence review, using the existing Bridge policy and
   review store without granting peer messages human approval authority.
 

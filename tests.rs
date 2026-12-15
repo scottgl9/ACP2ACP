@@ -60,6 +60,7 @@ fn msg(id: &str, to: &str, at: u64) -> Message {
         conversation_id: "edit".into(),
         recipient: to.into(),
         reply_to: None,
+        delegated_from: None,
         kind: Kind::Request,
         text: format!("Review synthetic note {id}"),
         expires_at: at + 60,
@@ -274,5 +275,137 @@ async fn rejects_oversized_line_before_json_parsing() -> Result<()> {
     let (mut io, r) = f.link();
     let _ = io.write_all(&vec![b'x'; 65_537]).await;
     assert!(timeout(Duration::from_secs(2), r).await.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_process_keeps_peer_input_separate_from_permissions_and_replay() -> Result<()> {
+    let f = Fixture::new()?;
+    let at = store::now();
+    let i = f.inbox("reviewer")?;
+    let d = Delivery {
+        sender: "writer".into(),
+        message: msg("claim", "reviewer", at),
+        hops: 0,
+    };
+    i.accept(&d, at)?;
+    assert_eq!(i.reserve(at)?, Some(d.clone()));
+    assert!(f.inbox("reviewer")?.reserve(at).is_err());
+    let script = f.t.path().join("standard_acp_fixture.py");
+    std::fs::write(
+        &script,
+        r#"
+import sys,json
+def send(msg):
+    print(json.dumps(dict(jsonrpc='2.0',**msg)),flush=True)
+for line in sys.stdin:
+    q=json.loads(line)
+    if q.get('method')=='initialize':
+        send(dict(id=q['id'],result=dict(protocolVersion=1,agentCapabilities={})))
+    if q.get('method')=='session/new':
+        assert q['params']['mcpServers']==[]
+        send(dict(id=q['id'],result=dict(sessionId='local-fixture')))
+    if q.get('method')=='session/prompt':
+        assert 'Review synthetic note claim' in q['params']['prompt'][0]['text']
+        send(dict(id='permission',method='session/request_permission',params={}))
+        denied=json.loads(sys.stdin.readline())
+        assert denied['result']['outcome']['outcome']=='cancelled'
+        send(dict(method='session/update',params=dict(sessionId='local-fixture',update=dict(sessionUpdate='agent_message_chunk',content=dict(type='text',text='Checked the synthetic note.')))))
+        send(dict(id=q['id'],result=dict(stopReason='end_turn')))
+"#,
+    )?;
+    let reply = crate::worker::prompt(
+        f.t.path(),
+        Path::new("/usr/bin/python3"),
+        &[script.into_os_string()],
+        &d.message.text,
+    )
+    .await?;
+    assert_eq!(reply, "Checked the synthetic note.");
+    i.finish(&d, Some(reply))?;
+    assert!(!i.accept(&d, at)?);
+    assert!(i.reserve(at)?.is_none());
+    let jobs = i.work()?;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, "ready");
+    let answer = jobs[0].reply.clone().unwrap();
+    assert_eq!(answer.reply_to.as_deref(), Some("claim"));
+    let reopened = f.inbox("reviewer")?;
+    assert_eq!(reopened.work()?[0].reply, Some(answer));
+    reopened.sent(&d)?;
+    assert_eq!(reopened.work()?[0].status, "sent");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_profile_peers_delegate_via_mcp_and_acp() -> Result<()> {
+    use rmcp::{ServiceExt, model::CallToolRequestParam};
+    let f = Fixture::new()?;
+    let fixture_ids = ["pi", "opencode", "codex", "claude-code"];
+    let mut policies = serde_json::Map::new();
+    for n in 0..4 {
+        let id = fixture_ids[n];
+        let token = format!("fixture-only-secret-at-least-32-bytes-{id}");
+        policies.insert(
+            id.into(),
+            json!({"team":"desk","token_sha256":store::verifier(&token),
+            "allow":[fixture_ids[(n+1)%4]]}),
+        );
+    }
+    install(&f.router.policy, &json!({"agents":policies}))?;
+    let mut peers = Vec::new();
+    let mut inboxes = Vec::new();
+    for id in fixture_ids {
+        let inbox = f.inbox(id)?;
+        let (a, h) = f.link();
+        let token = format!("fixture-only-secret-at-least-32-bytes-{id}");
+        peers.push((
+            std::sync::Arc::new(Peer::connect(a, Some((id, &token)), Some(inbox.clone())).await?),
+            h,
+        ));
+        inboxes.push(inbox);
+    }
+    let at = store::now();
+    peers[0].0.send(&msg("leg0", fixture_ids[1], at)).await?;
+    for i in 1..=3 {
+        let d = delivered(&inboxes[i], &format!("leg{}", i - 1)).await?;
+        let pol = Policy::load(&f.router.policy)?;
+        accepted(&f.router.outbox, &pol, fixture_ids[i]).await?;
+        assert_eq!(inboxes[i].reserve(at)?, Some(d.clone()));
+        let (server, client) = tokio::io::duplex(16 * 1024);
+        let tools =
+            crate::team_mcp::TeamTools::new(peers[i].0.clone(), d.clone(), inboxes[i].clone());
+        let serve = tokio::spawn(async move {
+            tools.serve(server).await?.waiting().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let c = ().serve(client).await?;
+        let tools = c.list_tools(Default::default()).await?.tools;
+        assert_eq!(tools.len(), 2);
+        let args = json!({"recipient":fixture_ids[(i+1)%4],"message_id":format!("leg{i}"),"text":"Check synthetic note"});
+        let q = CallToolRequestParam {
+            name: "send_peer".into(),
+            arguments: args.as_object().cloned(),
+        };
+        let outcome = c.call_tool(q).await?;
+        assert_ne!(outcome.is_error, Some(true));
+        inboxes[i].finish(&d, Some("Checked.".into()))?;
+        let dir = c
+            .call_tool(CallToolRequestParam {
+                name: "list_peers".into(),
+                arguments: None,
+            })
+            .await;
+        assert!(dir.is_err() || dir?.is_error == Some(true));
+        c.cancel().await?;
+        serve.await??;
+    }
+    let final_leg = delivered(&inboxes[0], "leg3").await?;
+    assert_eq!(final_leg.sender, "claude-code");
+    assert_eq!(final_leg.hops, 3);
+    for (p, h) in peers {
+        drop(p);
+        let _ = h.await?;
+    }
     Ok(())
 }
