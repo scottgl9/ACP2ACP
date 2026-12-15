@@ -1,0 +1,379 @@
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+
+const MAX_TEXT: usize = 8_192;
+const MAX_TTL: u64 = 86_400;
+const MAX_PENDING: i64 = 64;
+const MAX_RECORDS: i64 = 4_096;
+const MAX_HOPS: u8 = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Request,
+    Reply,
+    Update,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    pub message_id: String,
+    pub conversation_id: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    pub recipient: String,
+    pub kind: Kind,
+    pub text: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivery {
+    pub sender: String,
+    pub message: Message,
+    pub hops: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub message_id: String,
+    pub state: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPolicy {
+    pub team: String,
+    pub token_sha256: String,
+    #[serde(default)]
+    pub allow: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub agents: BTreeMap<String, AgentPolicy>,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn verifier(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && id != "."
+        && id != ".."
+}
+
+impl Policy {
+    pub fn load(path: &Path) -> Result<Self> {
+        use std::io::Read;
+        let f = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        f.take(65_537).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 65_536, "policy too large");
+        let p: Self = serde_json::from_slice(&bytes)?;
+        ensure!(
+            (1..=64).contains(&p.agents.len()),
+            "invalid team directory size"
+        );
+        for (name, agent) in &p.agents {
+            ensure!(
+                valid_id(name) && valid_id(&agent.team),
+                "invalid agent or team ID"
+            );
+            ensure!(
+                agent.token_sha256.len() == 64
+                    && agent
+                        .token_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid token verifier"
+            );
+            ensure!(
+                agent
+                    .allow
+                    .iter()
+                    .all(|target| p.agents.contains_key(target) && target != name),
+                "invalid grant"
+            );
+        }
+        ensure!(
+            p.agents
+                .values()
+                .map(|a| &a.token_sha256)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == p.agents.len(),
+            "verifiers must be unique"
+        );
+        Ok(p)
+    }
+    pub fn authenticated(&self, id: &str, hash: &str) -> bool {
+        self.agents
+            .get(id)
+            .is_some_and(|a| a.token_sha256.as_bytes().ct_eq(hash.as_bytes()).into())
+    }
+    fn same_team(&self, a: &str, b: &str) -> bool {
+        a != b
+            && self
+                .agents
+                .get(a)
+                .zip(self.agents.get(b))
+                .is_some_and(|(a, b)| a.team == b.team)
+    }
+    fn initiates(&self, a: &str, b: &str) -> bool {
+        self.same_team(a, b) && self.agents.get(a).is_some_and(|p| p.allow.contains(b))
+    }
+    pub fn directory(&self, a: &str) -> Vec<String> {
+        self.agents
+            .keys()
+            .filter(|b| self.initiates(a, b))
+            .cloned()
+            .collect()
+    }
+}
+
+// One router owns this path. SQLite transactions also serialize concurrent RPC handlers.
+#[derive(Clone)]
+pub struct RouterStore(pub PathBuf);
+
+fn db(path: &Path) -> Result<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(std::time::Duration::from_secs(2))?;
+    c.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;
+    Ok(c)
+}
+
+impl RouterStore {
+    pub fn open(path: PathBuf) -> Result<Self> {
+        db(&path)?.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS routed (
+             sender TEXT NOT NULL, id TEXT NOT NULL, recipient TEXT NOT NULL,
+             expiry INTEGER NOT NULL, envelope TEXT NOT NULL,
+             accepted INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY(sender,id)
+            );
+            CREATE INDEX IF NOT EXISTS route_pending ON routed(recipient,accepted,expiry);
+        ",
+        )?;
+        Ok(Self(path))
+    }
+
+    fn permitted(
+        c: &Connection,
+        policy: &Policy,
+        sender: &str,
+        m: &Message,
+        at: u64,
+    ) -> Result<u8> {
+        ensure!(policy.same_team(sender, &m.recipient), "route not allowed");
+        match &m.reply_to {
+            None => {
+                ensure!(
+                    m.kind == Kind::Request && policy.initiates(sender, &m.recipient),
+                    "route not allowed"
+                );
+                Ok(0)
+            }
+            Some(id) => {
+                let raw: Option<String> = c.query_row(
+                    "SELECT envelope FROM routed WHERE sender=?1 AND id=?2 AND recipient=?3 AND accepted=1 AND expiry>?4",
+                    params![m.recipient,id,sender,at as i64], |row| row.get(0),
+                ).optional()?;
+                let parent: Delivery =
+                    serde_json::from_str(&raw.context("return route not allowed")?)?;
+                ensure!(
+                    parent.message.conversation_id == m.conversation_id
+                        && m.expires_at <= parent.message.expires_at
+                        && parent.hops < MAX_HOPS,
+                    "return route not allowed"
+                );
+                ensure!(
+                    policy.initiates(&m.recipient, sender)
+                        || policy.initiates(sender, &m.recipient),
+                    "return route revoked"
+                );
+                // A reply/update never starts a new worker turn. A request
+                // citing a parent still needs the sender's own forward grant.
+                if m.kind == Kind::Request {
+                    ensure!(policy.initiates(sender, &m.recipient), "route not allowed");
+                }
+                Ok(parent.hops + 1)
+            }
+        }
+    }
+
+    pub fn admit(&self, policy: &Policy, sender: &str, m: Message, at: u64) -> Result<Receipt> {
+        ensure!(
+            valid_id(&m.message_id)
+                && valid_id(&m.conversation_id)
+                && valid_id(&m.recipient)
+                && m.reply_to.as_deref().is_none_or(valid_id)
+                && m.expires_at > at
+                && m.expires_at <= i64::MAX as u64
+                && m.expires_at - at <= MAX_TTL
+                && !m.text.trim().is_empty()
+                && m.text.len() <= MAX_TEXT,
+            "invalid or expired message"
+        );
+        let mut c = db(&self.0)?;
+        let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        t.execute("DELETE FROM routed WHERE expiry<=?1", [at as i64])?;
+        if let Some((raw, accepted)) = t
+            .query_row(
+                "SELECT envelope,accepted FROM routed WHERE sender=?1 AND id=?2",
+                params![sender, m.message_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?
+        {
+            let d: Delivery = serde_json::from_str(&raw)?;
+            ensure!(d.message == m, "message ID conflict");
+            return Ok(Receipt {
+                message_id: m.message_id,
+                state: if accepted { "accepted" } else { "queued" }.into(),
+            });
+        }
+        let hops = Self::permitted(&t, policy, sender, &m, at)?;
+        let queued: i64 = t.query_row(
+            "SELECT count(*) FROM routed WHERE recipient=?1 AND accepted=0",
+            [&m.recipient],
+            |r| r.get(0),
+        )?;
+        let total: i64 = t.query_row("SELECT count(*) FROM routed", [], |r| r.get(0))?;
+        ensure!(
+            queued < MAX_PENDING && total < MAX_RECORDS,
+            "router capacity reached"
+        );
+        let delivery = Delivery {
+            sender: sender.into(),
+            message: m,
+            hops,
+        };
+        let m = &delivery.message;
+        t.execute(
+            "INSERT INTO routed(sender,id,recipient,expiry,envelope) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                sender,
+                m.message_id,
+                m.recipient,
+                m.expires_at as i64,
+                serde_json::to_string(&delivery)?
+            ],
+        )?;
+        t.commit()?;
+        Ok(Receipt {
+            message_id: m.message_id.clone(),
+            state: "queued".into(),
+        })
+    }
+
+    pub fn next(&self, policy: &Policy, recipient: &str, at: u64) -> Result<Option<Delivery>> {
+        let c = db(&self.0)?;
+        let mut s=c.prepare("SELECT envelope FROM routed WHERE recipient=?1 AND accepted=0 AND expiry>?2 ORDER BY rowid LIMIT 64")?;
+        for row in s.query_map(params![recipient, at as i64], |r| r.get::<_, String>(0))? {
+            let x: Delivery = serde_json::from_str(&row?)?;
+            if Self::permitted(&c, policy, &x.sender, &x.message, at).is_ok() {
+                return Ok(Some(x));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn acknowledge(&self, recipient: &str, d: &Delivery) -> Result<()> {
+        db(&self.0)?.execute("UPDATE routed SET accepted=1 WHERE recipient=?1 AND sender=?2 AND id=?3 AND envelope=?4",
+            params![recipient,d.sender,d.message.message_id,serde_json::to_string(d)?])?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct Inbox {
+    path: PathBuf,
+    owner: String,
+}
+
+impl Inbox {
+    pub fn open(path: PathBuf, owner: &str) -> Result<Self> {
+        ensure!(valid_id(owner), "invalid inbox owner");
+        let c = db(&path)?;
+        c.execute_batch("CREATE TABLE IF NOT EXISTS owner (slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS inbox (sender TEXT NOT NULL, id TEXT NOT NULL, expiry INTEGER NOT NULL, envelope TEXT NOT NULL, PRIMARY KEY(sender,id));")?;
+        c.execute("INSERT OR IGNORE INTO owner VALUES(1,?1)", [owner])?;
+        let stored: String = c.query_row("SELECT id FROM owner WHERE slot=1", [], |r| r.get(0))?;
+        ensure!(stored == owner, "inbox belongs to another peer");
+        Ok(Self {
+            path,
+            owner: owner.into(),
+        })
+    }
+
+    pub fn accept(&self, d: &Delivery, at: u64) -> Result<bool> {
+        ensure!(
+            d.message.recipient == self.owner
+                && valid_id(&d.sender)
+                && valid_id(&d.message.message_id)
+                && d.message.expires_at > at
+                && d.message.expires_at <= i64::MAX as u64
+                && d.message.expires_at - at <= MAX_TTL
+                && d.message.text.len() <= MAX_TEXT
+                && d.hops <= MAX_HOPS,
+            "invalid delivery"
+        );
+        let mut c = db(&self.path)?;
+        let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        t.execute("DELETE FROM inbox WHERE expiry<=?1", [at as i64])?;
+        let raw = serde_json::to_string(d)?;
+        if let Some(existing) = t
+            .query_row(
+                "SELECT envelope FROM inbox WHERE sender=?1 AND id=?2",
+                params![d.sender, d.message.message_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            ensure!(existing == raw, "delivery ID conflict");
+            return Ok(false);
+        }
+        let n: i64 = t.query_row("SELECT count(*) FROM inbox", [], |r| r.get(0))?;
+        ensure!(n < MAX_RECORDS, "inbox capacity reached");
+        t.execute(
+            "INSERT INTO inbox VALUES(?1,?2,?3,?4)",
+            params![
+                d.sender,
+                d.message.message_id,
+                d.message.expires_at as i64,
+                raw
+            ],
+        )?;
+        t.commit()?;
+        Ok(true)
+    }
+
+    pub fn messages(&self, at: u64) -> Result<Vec<Delivery>> {
+        let c = db(&self.path)?;
+        let mut s = c.prepare("SELECT envelope FROM inbox WHERE expiry>?1 ORDER BY rowid")?;
+        s.query_map([at as i64], |r| r.get::<_, String>(0))?
+            .map(|r| Ok(serde_json::from_str(&r?)?))
+            .collect()
+    }
+}
