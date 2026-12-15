@@ -22,7 +22,11 @@ jobs:
       - run: bash demo-four.sh
       - run: bash demo-coordinate.sh
       - run: bash demo-long-task.sh
-      - run: bash demo-team-patch.sh
+      - name: Verify two-, three-, and four-peer patch teams
+        run: |
+          bash demo-team-patch.sh 2
+          bash demo-team-patch.sh 3
+          bash demo-team-patch.sh 4
   workboard:
     name: Real Workboard v0.4.0 milestone mirror
     runs-on: ubuntu-latest

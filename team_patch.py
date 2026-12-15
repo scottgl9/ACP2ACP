@@ -62,6 +62,29 @@ def export_audit(db, key, dest):
     finally:
         con.close()
 
+def patch_prompt(brief, peer_count):
+    if peer_count == 2:
+        roles = (
+            "Ask your only teammate to edit. Once their handoff arrives, you as the "
+            "non-editing lead must test the resulting digest and independently review that same tested digest."
+        )
+    elif peer_count == 3:
+        roles = (
+            "Ask one teammate to edit. Once their handoff arrives, you as the non-editing lead "
+            "must test the resulting digest, then ask the other teammate to independently review that tested digest."
+        )
+    else:
+        roles = (
+            "Ask a teammate to edit, another to test the resulting digest, and a third "
+            "teammate to independently review that tested digest."
+        )
+    return (
+        f"{brief}\nCoordinate this patch through the proposal MCP tools. {roles} "
+        "Do not edit the proposal yourself. The editor must not review their own diff. "
+        "Wait for each handoff before starting the next step; never merge or push. "
+        "Tell the requester the final digest and any missing evidence."
+    )
+
 def team_task(config, task, cli, output):
     # Unix socket lives in a private short directory. Nothing in the source
     # repo, user native profile, or Git remote is changed by this launcher.
@@ -141,10 +164,7 @@ def team_task(config, task, cli, output):
         ttl=task.get("ttl_seconds",900)
         if not 60<=ttl<=86400:
             raise ValueError("task ttl_seconds must be 60–86400")
-        prompt=task["brief"] + ("\nCoordinate this patch through the proposal MCP tools. "
-            "Ask a teammate to edit, another to test the resulting digest, and an independent "
-            "peer to review that tested digest. Wait for each handoff; never merge or push. "
-            "Tell the requester the final digest and any missing evidence.")
+        prompt=patch_prompt(task["brief"], len(labels))
         r=call(["send",str(socket),requester,keys[requester]],json.dumps(dict(message_id=task_id,
             conversation_id=task_id,recipient=task["lead"],kind="request",text=prompt,
             expires_at=int(time.time())+ttl)))

@@ -192,8 +192,9 @@ adapter and its dedicated existing authenticated profile. Forward only the
 environment variables it genuinely needs. Do not put actual API keys or
 tokens in your config or repo. For a two-peer trial, remove the other peers,
 pick a configured lead, and give the other peer a small implementation task;
-the lead can verify and independently review. With four peers, edit, test,
-and review can go to three different agents.
+the lead tests and independently reviews that exact diff. With three peers,
+the lead tests and a different non-editing peer reviews. With four peers,
+edit, test, and review go to three different teammates.
 
 ```bash
 cargo build --locked
@@ -220,9 +221,11 @@ A crash mid-edit or mid-check leaves the proposal unavailable for approval
 until inspected. `--check` verifies paths and named environment variables,
 not provider authentication.
 
-`bash demo-team-patch.sh` exercises two different leads with four deterministic
-ACP subprocesses in real, disposable Git clones, produces two actual tested
-and independently reviewed diffs, and verifies the original repo is unchanged.
+`bash demo-team-patch.sh 2` exercises two different leads in a two-peer team.
+`bash demo-team-patch.sh 3` and `bash demo-team-patch.sh 4` exercise the same
+workflow with three and four peers. Each uses deterministic ACP subprocesses
+and real, disposable Git clones, verifies test and review evidence against
+the exact patch digest, and checks that the original repo is unchanged.
 It is not a claim that authenticated models have completed the same run.
 
 ## Optional: mirror checkpoints to Soulsteads Workboard
