@@ -86,7 +86,7 @@ for line in sys.stdin:
     print(json.dumps(dict(jsonrpc="2.0",id=q["id"],result=result)),flush=True)
 """
 
-def run(adapter):
+def run(adapter, full_turn=False):
     model = ThreadingHTTPServer(("127.0.0.1", 0), FixtureModel)
     threading.Thread(target=model.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{model.server_port}/v1"
@@ -153,6 +153,14 @@ def run(adapter):
                     dict(type="stdio", name="acp2acp_team", command=sys.executable,
                          args=[str(fixture), str(audit)], env=[])
                 ]))["sessionId"]
+                if not full_turn:
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        if audit.is_file() and "tools/list" in audit.read_text().splitlines():
+                            print("PASS: native Codex ACP opened a session and discovered the fixture MCP directory.")
+                            return
+                        time.sleep(0.05)
+                    raise RuntimeError("Codex did not discover the fixture MCP directory")
                 result = rpc(3, "session/prompt", dict(sessionId=session, prompt=[
                     dict(type="text", text="Find the peer in the fixture directory using only list_peers.")
                 ]))
@@ -168,9 +176,9 @@ def run(adapter):
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait()
-                if not any(called for _, called in requests):
+                if full_turn and not any(called for _, called in requests):
                     print(err.read_text(errors="replace")[-1800:], file=sys.stderr)
         model.shutdown()
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    run(sys.argv[1], full_turn="--full-turn" in sys.argv[2:])
