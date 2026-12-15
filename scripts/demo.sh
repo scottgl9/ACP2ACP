@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 umask 077
-BIN="${ACP2ACP_BIN:-target/debug/acp2acp}"
+BIN="${ACP2ACP_BIN:-$ROOT/target/debug/acp2acp}"
 DIR="$(mktemp -d /tmp/acp2acp.XXXXXX)"
 router=
 reviewer=

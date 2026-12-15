@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 umask 077
 TEAM_SIZE="${1:-4}"
 case "$TEAM_SIZE" in
     2|3|4) ;;
     *) echo "Usage: $0 [2|3|4]" >&2; exit 2 ;;
 esac
-ROOT="$(pwd)"
 DIR="$(mktemp -d /tmp/acp2acp-team.XXXXXX)"
 trap 'rm -rf "$DIR"' EXIT
 mkdir -m 700 "$DIR/source" "$DIR/output"
@@ -34,12 +34,12 @@ p,root,git,python,size=pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]),*sys.
 role_names=["pi","codex","opencode","claude-code"][:int(size)]
 config=dict(repo=str(p/"source"), output=str(p/"output"),acp2acp=str(root/"target/debug/acp2acp"),git=git,
   check=dict(command=python,args=["check.py"],approved_in_isolated_environment=True),
-  peers={s:dict(command=python,args=[str(root/"patch_fixture.py"),s,*role_names]) for s in role_names},
+  peers={s:dict(command=python,args=[str(root/"scripts"/"fixtures"/"patch_fixture.py"),s,*role_names]) for s in role_names},
   tasks=[dict(lead="codex",brief="PATCH_WORKFLOW_GREET: capitalize hello",allowed_files=["app.py"],runner_timeout_seconds=30),
          dict(lead="pi",brief="PATCH_WORKFLOW_FAREWELL: capitalize bye",allowed_files=["app.py"],runner_timeout_seconds=30)])
 (p/"team.json").write_text(json.dumps(config))
 PY
-python3 team_patch.py "$DIR/team.json"
+python3 "$ROOT/team_patch.py" "$DIR/team.json"
 python3 - "$DIR/output" "$TEAM_SIZE" <<'PY'
 import pathlib,json,sys
 root=pathlib.Path(sys.argv[1]); size=int(sys.argv[2]); roles={}

@@ -7,13 +7,6 @@ license = "Apache-2.0"
 authors = ["Scott Glover <scottgl@gmail.com>"]
 publish = false
 
-[lib]
-path = "lib.rs"
-
-[[bin]]
-name = "acp2acp"
-path = "main.rs"
-
 [dependencies]
 agent-client-protocol = "=3.3.0"
 anyhow = "1"

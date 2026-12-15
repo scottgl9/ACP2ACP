@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 umask 077
-BIN="$(cd "$(dirname "${ACP2ACP_BIN:-target/debug/acp2acp}")" && pwd)/$(basename "${ACP2ACP_BIN:-target/debug/acp2acp}")"
-FIXTURE="$(pwd)/coordination_fixture.py"
+BIN="$(cd "$(dirname "${ACP2ACP_BIN:-$ROOT/target/debug/acp2acp}")" && pwd)/$(basename "${ACP2ACP_BIN:-$ROOT/target/debug/acp2acp}")"
+FIXTURE="$ROOT/scripts/fixtures/coordination_fixture.py"
 DIR="$(mktemp -d /tmp/acp2acp-long.XXXXXX)"
 router=; lead=; helper=; listener=; mirror=
 cleanup() {
