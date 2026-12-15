@@ -22,7 +22,7 @@ struct Profile {
     harness: String,
     command: PathBuf,
     #[serde(default)]
-    args: Vec<OsString>,
+    args: Vec<String>,
     #[serde(default)]
     forward_env: Vec<String>,
     workspace: PathBuf,
@@ -80,6 +80,7 @@ fn tool_config(socket: &str, id: &str, token: &Path, inbox: &Path, d: &Delivery)
 /// but cannot wait synchronously for another model while holding the turn.
 pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Path) -> Result<()> {
     let profile = Profile::load(profile)?;
+    let args = profile.args.iter().map(OsString::from).collect::<Vec<_>>();
     ensure!(
         Path::new(socket).is_absolute() && token.is_absolute() && dir.is_absolute(),
         "use absolute socket, token, and inbox paths for an agent profile"
@@ -128,7 +129,7 @@ pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Pat
                     worker::with_profile(
                         &profile.workspace,
                         &profile.command,
-                        &profile.args,
+                        &args,
                         &d.message.text,
                         &profile.forward_env,
                         mcp,
@@ -183,4 +184,23 @@ pub async fn mcp(
         .source;
     let peer = Arc::new(connect(socket, id, token, None).await?);
     team_mcp::serve(team_mcp::TeamTools::new(peer, source, inbox)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn profiles_read_plain_json_argument_strings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("profile.json");
+        std::fs::write(
+            &config,
+            serde_json::to_vec(&json!({
+                "harness":"opencode","command":"/usr/bin/python3","args":["acp"],
+                "workspace":temp.path().join("work")
+            }))?,
+        )?;
+        assert_eq!(Profile::load(&config)?.args, ["acp"]);
+        Ok(())
+    }
 }
