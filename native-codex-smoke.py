@@ -27,8 +27,12 @@ class FixtureModel(BaseHTTPRequestHandler):
         if not self.path.endswith("/responses"):
             self.send_error(404)
             return
-        tool = next((t.get("name") for t in req.get("tools", [])
-                     if "list_peers" in t.get("name", "")), None)
+        names = []
+        for definition in req.get("tools", []):
+            for t in definition.get("tools", [definition]):
+                names.append((t.get("name", ""), definition.get("name", "") if definition.get("type")=="namespace" else ""))
+        tool, namespace = next(((n, ns) for n, ns in names if "list_peers" in n), (None, ""))
+        print("loopback request", self.path, "tools", names, file=sys.stderr, flush=True)
         called = "FIXTURE_PEER" in json.dumps(req.get("input", []))
         requests.append((tool, called))
         self.send_response(200)
@@ -51,6 +55,8 @@ class FixtureModel(BaseHTTPRequestHandler):
         if tool and not called:
             item = dict(type="function_call", id=f"fc_{task}", call_id=f"call_{task}",
                         name=tool, arguments="{}", status="completed")
+            if namespace:
+                item["namespace"] = namespace
             event("response.output_item.added", output_index=0, item=dict(item, arguments="", status="in_progress"))
             event("response.function_call_arguments.delta", item_id=item["id"], output_index=0, delta="{}")
             event("response.function_call_arguments.done", item_id=item["id"], output_index=0, arguments="{}")
@@ -101,7 +107,9 @@ def run(adapter):
         scratch.mkdir(mode=0o700)
         (home / "auth.json").write_text('{"OPENAI_API_KEY":"fixture-only"}')
         (home / "config.toml").write_text(
-            f'model = "gpt-5.4"\nopenai_base_url = "{url}"\napproval_policy = "on-request"\n'
+            f'model = "gpt-5.4"\nmodel_provider = "fixture"\napproval_policy = "on-request"\n'
+            f'[model_providers.fixture]\nname = "Loopback fixture"\nbase_url = "{url}"\nenv_key = "OPENAI_API_KEY"\n'
+            'wire_api = "responses"\nrequires_openai_auth = false\nsupports_websockets = false\n'
         )
         fixture = home / "mcp.py"
         fixture.write_text(MCP)
@@ -160,7 +168,7 @@ def run(adapter):
                     dict(type="text", text="Find the peer in the fixture directory using only list_peers.")
                 ]))
                 assert result["stopReason"] == "end_turn", result
-                assert "tools/call" in audit.read_text().splitlines()
+                assert "tools/call" in audit.read_text().splitlines(), (audit.read_text(), requests, updates[-4:])
                 assert any(called for _, called in requests), requests
                 assert "NATIVE_CODEX_FIXTURE_REPLY" in json.dumps(updates)
                 print("PASS: native Codex ACP session invoked the fixture MCP directory in a loopback model turn.")
