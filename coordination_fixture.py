@@ -3,7 +3,6 @@ import json
 import subprocess
 import sys
 
-owner, teammate = sys.argv[1:]
 mcp = None
 
 def out(message):
@@ -101,17 +100,19 @@ def respond(prompt):
         return "Interim note: waiting for teammate input"
     return with_tools(mcp, dispatch)
 
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request.get("method")
-    if method == "initialize":
-        out(dict(id=request["id"], result=dict(protocolVersion=1, agentCapabilities={})))
-    elif method == "session/new":
-        mcp, = request["params"]["mcpServers"]
-        assert mcp["name"] == "acp2acp_team"
-        out(dict(id=request["id"], result=dict(sessionId=owner)))
-    elif method == "session/prompt":
-        answer = respond(request["params"]["prompt"][0]["text"])
-        out(dict(method="session/update", params=dict(sessionId=owner,
-            update=dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer)))))
-        out(dict(id=request["id"], result=dict(stopReason="end_turn")))
+if __name__ == "__main__":
+    owner, teammate = sys.argv[1:]
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request.get("method")
+        if method == "initialize":
+            out(dict(id=request["id"], result=dict(protocolVersion=1, agentCapabilities={})))
+        elif method == "session/new":
+            mcp, = request["params"]["mcpServers"]
+            assert mcp["name"] == "acp2acp_team"
+            out(dict(id=request["id"], result=dict(sessionId=owner)))
+        elif method == "session/prompt":
+            answer = respond(request["params"]["prompt"][0]["text"])
+            out(dict(method="session/update", params=dict(sessionId=owner,
+                update=dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer)))))
+            out(dict(id=request["id"], result=dict(stopReason="end_turn")))

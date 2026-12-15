@@ -197,7 +197,22 @@ async fn main() -> Result<()> {
             )
             .await?
         }
-        ["team-tool", socket, id, token, dir, sender, mid, generation] => {
+        [
+            "team-tool",
+            socket,
+            id,
+            token,
+            dir,
+            sender,
+            mid,
+            generation,
+            extra @ ..,
+        ] => {
+            let proposal = match extra {
+                [] => None,
+                [path] => Some(Path::new(path)),
+                _ => bail!("invalid internal tool arguments"),
+            };
             agent::mcp(
                 socket,
                 id,
@@ -206,9 +221,15 @@ async fn main() -> Result<()> {
                 sender,
                 mid,
                 generation.parse()?,
+                proposal,
             )
             .await?
         }
+        ["patch-report", path] => {
+            let p = acp2acp::patch_work::Proposal::load(Path::new(path))?;
+            println!("{}", serde_json::to_string_pretty(&p.inspect(true)?)?);
+        }
+
         ["work", peer, dir] => {
             private_dir(Path::new(dir))?;
             let i = Inbox::open(Path::new(dir).join("inbox.sqlite3"), peer)?;

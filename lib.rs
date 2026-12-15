@@ -1,4 +1,5 @@
 pub mod coordination;
+pub mod patch_work;
 pub mod store;
 pub mod team_mcp;
 #[cfg(test)]

@@ -184,6 +184,47 @@ not replay it. Only a deliberate wait between completed turns resumes.
 router after checkpoint one, then verifies three distinct checkpoint updates
 and one final reply using deterministic ACP processes.
 
+## Ship a reviewable patch without a fixed lead
+
+Use [team-patch.example.json](team-patch.example.json) to start two to four
+ACP harnesses from one local config. Point each profile at an installed
+adapter and its dedicated existing authenticated profile. Forward only the
+environment variables it genuinely needs. Do not put actual API keys or
+tokens in your config or repo. For a two-peer trial, remove the other peers,
+pick a configured lead, and give the other peer a small implementation task;
+the lead can verify and independently review. With four peers, edit, test,
+and review can go to three different agents.
+
+```bash
+cargo build --locked
+python3 team_patch.py /path/to/team.json --check
+python3 team_patch.py /path/to/team.json
+```
+
+The launcher clones a clean local Git repo for each task. Start with a
+small plain-text change and an explicit tracked-file allowlist. Model tools
+can read and replace exact text in that allowlist, inspect the diff, run one
+operator-approved check, and record review of the exact digest. An editor
+cannot independently approve its own proposal. Another edit invalidates
+old check and review decisions. The launcher exports `proposal.diff`,
+`result.json` and `handoffs.json`; they show the result, who assigned and
+accepted the work, test evidence, and who reviewed it. It never commits,
+pushes, merges, or changes the original repo.
+
+The proposal gate is **not an OS sandbox**. A repository's test code can
+execute code; configure a trusted sandboxed test wrapper and leave
+`approved_in_isolated_environment` false until you've done that. The
+test subprocess gets a temporary home and does not inherit provider
+credentials. Trust the installed native harness and isolate its profile.
+A crash mid-edit or mid-check leaves the proposal unavailable for approval
+until inspected. `--check` verifies paths and named environment variables,
+not provider authentication.
+
+`bash demo-team-patch.sh` exercises two different leads with four deterministic
+ACP subprocesses in real, disposable Git clones, produces two actual tested
+and independently reviewed diffs, and verifies the original repo is unchanged.
+It is not a claim that authenticated models have completed the same run.
+
 ## Optional: mirror checkpoints to Soulsteads Workboard
 
 Use [Workboard](https://github.com/soulsteads/soulsteads-agent-workboard) for

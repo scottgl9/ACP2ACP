@@ -26,6 +26,8 @@ struct Profile {
     #[serde(default)]
     forward_env: Vec<String>,
     workspace: PathBuf,
+    #[serde(default)]
+    proposal_spec: Option<PathBuf>,
     #[serde(default = "default_turn_timeout")]
     turn_timeout_seconds: u64,
 }
@@ -85,12 +87,23 @@ fn tool_config(
     inbox: &Path,
     d: &Delivery,
     generation: u8,
+    proposal: Option<&Path>,
 ) -> Result<Value> {
     let bin = std::env::current_exe()?;
-    Ok(json!([{"type":"stdio","name":"acp2acp_team","command":bin,
-        "args":["team-tool",socket,id,token.to_str().context("non-UTF-8 credential path")?,
-             inbox.to_str().context("non-UTF-8 inbox path")?,d.sender,d.message.message_id,generation.to_string()],
-        "env":[]}]))
+    let mut args = vec![
+        "team-tool".to_string(),
+        socket.into(),
+        id.into(),
+        token.to_str().context("non-UTF-8 credential path")?.into(),
+        inbox.to_str().context("non-UTF-8 inbox path")?.into(),
+        d.sender.clone(),
+        d.message.message_id.clone(),
+        generation.to_string(),
+    ];
+    if let Some(p) = proposal {
+        args.push(p.to_str().context("non-UTF-8 proposal path")?.into());
+    }
+    Ok(json!([{"type":"stdio","name":"acp2acp_team","command":bin,"args":args,"env":[]}]))
 }
 
 /// Starts one explicit peer runner. A model may queue bounded delegated text
@@ -98,6 +111,11 @@ fn tool_config(
 pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Path) -> Result<()> {
     let profile = Profile::load(profile)?;
     let args = profile.args.iter().map(OsString::from).collect::<Vec<_>>();
+    let proposal = profile
+        .proposal_spec
+        .as_deref()
+        .map(acp2acp::patch_work::Proposal::load)
+        .transpose()?;
     ensure!(
         Path::new(socket).is_absolute() && token.is_absolute() && dir.is_absolute(),
         "use absolute socket, token, and inbox paths for an agent profile"
@@ -164,7 +182,13 @@ pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Pat
                     } else {
                         prompt
                     };
-                    let mcp = tool_config(socket, id, token, dir, &d, generation)?;
+                    let spec = profile.proposal_spec.as_deref().filter(|_| {
+                        !d.message.kind.is_question()
+                            && proposal
+                                .as_ref()
+                                .is_some_and(|s| s.request_id == d.message.conversation_id)
+                    });
+                    let mcp = tool_config(socket, id, token, dir, &d, generation, spec)?;
                     let left = d.message.expires_at.saturating_sub(store::now());
                     ensure!(left > 0, "task expired before native execution");
                     worker::with_profile(
@@ -212,6 +236,7 @@ pub async fn mcp(
     sender: &str,
     message_id: &str,
     generation: u8,
+    proposal: Option<&Path>,
 ) -> Result<()> {
     super::private_dir(dir)?;
     let inbox = Inbox::open(dir.join("inbox.sqlite3"), id)?;
@@ -230,8 +255,11 @@ pub async fn mcp(
         "team tools are not active for this turn"
     );
     let peer = Arc::new(connect(socket, id, token, None).await?);
-    team_mcp::serve(team_mcp::TeamTools::for_turn(
-        peer, source, inbox, generation,
+    let proposal = proposal
+        .map(acp2acp::patch_work::Proposal::load)
+        .transpose()?;
+    team_mcp::serve(team_mcp::TeamTools::for_proposal(
+        peer, source, inbox, generation, proposal,
     ))
     .await
 }

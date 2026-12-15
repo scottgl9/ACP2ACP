@@ -22,6 +22,7 @@ jobs:
       - run: bash demo-four.sh
       - run: bash demo-coordinate.sh
       - run: bash demo-long-task.sh
+      - run: bash demo-team-patch.sh
   workboard:
     name: Real Workboard v0.4.0 milestone mirror
     runs-on: ubuntu-latest

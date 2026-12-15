@@ -1,0 +1,47 @@
+{
+  "repo": "/absolute/path/to/clean/local/repo",
+  "output": "/tmp/acp-patches",
+  "git": "/usr/bin/git",
+  "acp2acp": "/absolute/path/to/acp2acp",
+  "check": {
+    "command": "/absolute/path/to/operator-approved-isolated-check",
+    "args": [],
+    "approved_in_isolated_environment": false
+  },
+  "peers": {
+    "pi": {
+      "command": "/absolute/path/to/openma-pi-acp",
+      "forward_env": ["PATH", "HOME", "PI_ACP_PI_PACKAGE_DIR", "PI_CODING_AGENT_DIR"],
+      "description": "Can implement a focused change or coordinate and summarize a task"
+    },
+    "opencode": {
+      "command": "/absolute/path/to/opencode", "args": ["acp"],
+      "forward_env": ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG"],
+      "description": "Can edit and verify small CLI changes"
+    },
+    "codex": {
+      "command": "/absolute/path/to/codex-acp",
+      "forward_env": ["PATH", "HOME", "CODEX_HOME"],
+      "description": "Can coordinate changes and independently review a tested diff"
+    },
+    "claude-code": {
+      "command": "/absolute/path/to/claude-acp-rust",
+      "forward_env": ["PATH", "HOME", "CLAUDE_CODE_EXECUTABLE", "CLAUDE_CONFIG_DIR"],
+      "description": "Can review behavior, run the approved check, and report risks"
+    }
+  },
+  "tasks": [
+    {
+      "lead": "codex",
+      "brief": "Make one small, explicitly specified CLI behavior change.",
+      "allowed_files": ["src/cli.rs", "tests/cli.rs"],
+      "ttl_seconds": 1800
+    },
+    {
+      "lead": "pi",
+      "brief": "Make a second independent improvement with a concrete expected result.",
+      "allowed_files": ["src/cli.rs", "tests/cli.rs"],
+      "ttl_seconds": 1800
+    }
+  ]
+}
