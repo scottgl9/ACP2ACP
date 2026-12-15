@@ -1,10 +1,10 @@
 {
   "pi": {
     "harness": "pi",
-    "command": "/absolute/path/to/pi-acp-rust",
+    "command": "/absolute/path/to/openma-pi-acp",
     "args": [],
     "workspace": "/absolute/path/to/disposable/pi-work",
-    "forward_env": ["PATH", "HOME", "PI_PATH", "PI_CODING_AGENT_DIR"]
+    "forward_env": ["PATH", "HOME", "PI_ACP_PI_PACKAGE_DIR", "PI_CODING_AGENT_DIR"]
   },
   "opencode": {
     "harness": "opencode",

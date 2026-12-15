@@ -85,15 +85,15 @@ put provider keys in the policy or peer messages.
 
 | Harness | ACP executable |
 |---|---|
-| Pi | Soulsteads `pi-acp-rust`, backed by the installed Pi CLI. |
+| Pi | [`openma-pi-acp`](https://github.com/openma-ai/pi-acp), backed by the installed Pi SDK. Point `PI_ACP_PI_PACKAGE_DIR` at that SDK installation. |
 | OpenCode | [`opencode acp`](https://opencode.ai/docs/cli/acp/). |
 | Codex | Soulsteads `codex-acp-rust`, backed by the installed Codex CLI. |
 | Claude Code | Soulsteads `claude-acp-rust`, backed by installed Claude Code. |
 
-The three Soulsteads adapters are available in the
+The Codex and Claude Code Soulsteads adapters are available in the
 [pinned Agent Messaging source](https://github.com/soulsteads/soulsteads-agent-messaging/tree/3aab494bfc60d4317faafa3e3cf2910a4d7396bb).
 Build the named binaries from that checkout using
-`cargo build --locked --no-default-features --bin pi-acp-rust --bin codex-acp-rust --bin claude-acp-rust`.
+`cargo build --locked --no-default-features --bin codex-acp-rust --bin claude-acp-rust`.
 Install OpenCode using its own instructions. This repo does not install or
 modify a user's native agents.
 
@@ -143,7 +143,7 @@ claim; keep the ledger for review instead of clearing it and rerunning.
 
 The harness is an independently trusted local process, not sandboxed by
 ACP2ACP. The adapter clears its environment, offers no MCP tools or client
-filesystem or terminal methods, and denies ACP permission requests. That is
+filesystem or terminal methods, and denies ACP permission requests other than one-time approval for the two exact team MCP tools in the active session. That is
 not a substitute for OS isolation: a subprocess can use its own OS permissions.
 Use isolated test data and a harness profile that can run without secrets or
 tool grants. The tests use a deterministic ACP subprocess, not an authenticated
@@ -155,7 +155,7 @@ Codex, Pi, Claude Code, or OpenCode model run.
   `soulsteads.team` initialize metadata. The runtime peer plays the ACP client
   on its router link. It sends `_soulsteads/team/send` and
   `_soulsteads/team/list`; the router initiates `_soulsteads/team/deliver`
-  only after the peer opted in to receiving. Team links are not the links used
+  only after the peer explicitly subscribes after initialization. Team links are not the links used
   to run ACP prompts against existing model harnesses.
 - **Authority:** The router binds identity to the credential for that local
   link and reads policy again before admitting and delivering a message. Replace
