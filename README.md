@@ -117,7 +117,7 @@ never makes decisions about whom to contact.
 `demo-four.sh` starts four separate peer processes, one per profile name, with
 an offline, deterministic stand-in as the ACP harness. It verifies agent
 tool calls over MCP and peer messages over ACP from Pi-profile → OpenCode-profile
-→ Codex-profile → Claude-Code-profile. This tests the full protocol path
+→ Codex-profile → Claude-Code-profile, which starts after the other three finish to test offline delivery. This tests the full protocol path
 without model credentials; it is not a live-provider certification. Native
 qualification requires a run with each installed adapter, separate authorized
 provider profiles, a synthetic prompt, and verification that each request

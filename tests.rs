@@ -409,3 +409,63 @@ async fn four_profile_peers_delegate_via_mcp_and_acp() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_twelve_directed_harness_pairs_deliver_to_the_intended_peer() -> Result<()> {
+    let f = Fixture::new()?;
+    let roles = ["pi", "opencode", "codex", "claude-code"];
+    let mut policies = serde_json::Map::new();
+    for id in roles {
+        let token = format!("fixture-only-capability-non-secret-{id}");
+        let grants = roles
+            .iter()
+            .copied()
+            .filter(|other| *other != id)
+            .collect::<Vec<_>>();
+        policies.insert(
+            id.into(),
+            json!({"team":"desk","token_sha256":store::verifier(&token),"allow":grants}),
+        );
+    }
+    install(&f.router.policy, &json!({"agents":policies}))?;
+    let mut connected = Vec::new();
+    for id in roles {
+        let inbox = f.inbox(id)?;
+        let (io, h) = f.link();
+        let token = format!("fixture-only-capability-non-secret-{id}");
+        connected.push((
+            Peer::connect(io, Some((id, &token)), Some(inbox.clone())).await?,
+            inbox,
+            h,
+        ));
+    }
+    let at = store::now();
+    let mut sends = Vec::new();
+    for (a, sender) in roles.iter().enumerate() {
+        for (b, recipient) in roles.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            let peer = &connected[a].0;
+            let message = msg(&format!("{sender}-to-{recipient}"), recipient, at);
+            sends.push(async move { peer.send(&message).await });
+        }
+    }
+    for receipt in futures::future::join_all(sends).await {
+        assert_eq!(receipt?.state, "queued");
+    }
+    for (idx, recipient) in roles.iter().enumerate() {
+        let inbox = &connected[idx].1;
+        for sender in roles.iter().filter(|id| *id != recipient) {
+            let delivery = delivered(inbox, &format!("{sender}-to-{recipient}")).await?;
+            assert_eq!(&delivery.sender, sender);
+            assert_eq!(&delivery.message.recipient, recipient);
+        }
+        assert_eq!(inbox.messages(store::now())?.len(), 3);
+    }
+    for (p, _, h) in connected {
+        drop(p);
+        let _ = h.await?;
+    }
+    Ok(())
+}

@@ -39,12 +39,20 @@ SOCK="$DIR/router/router.sock"
 for _ in {1..100}; do [[ -S "$SOCK" ]] && break; sleep .05; done
 [[ -S "$SOCK" ]]
 "$BIN" listen "$SOCK" observer "$DIR/observer.key" "$DIR/observer" & pids+=("$!")
-for role in "${roles[@]}"; do
+start_peer() {
+  local role=$1
   "$BIN" agent "$SOCK" "$role" "$DIR/$role.key" "$DIR/$role" "$DIR/$role.json" & pids+=("$!")
-done
+}
+for role in pi opencode codex; do start_peer "$role"; done
 "$BIN" send "$SOCK" observer "$DIR/observer.key" < "$DIR/start.json" | grep -Fq '"queued"'
 for i in 0 1 2 3; do
   role="${roles[$i]}"
+  if [[ "$role" == claude-code ]]; then
+    # The Codex-profile fixture only reports a finished turn after it has
+    # received the router's durable queue receipt for its offline teammate.
+    "$BIN" inbox "$role" "$DIR/$role" | python3 -c 'import json,sys; assert json.load(sys.stdin)==[]'
+    start_peer "$role"
+  fi
   done_ok=0
   for _ in {1..100}; do
     if "$BIN" work "$role" "$DIR/$role" | grep -Fq '"status": "sent"'; then done_ok=1; break; fi
