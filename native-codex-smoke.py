@@ -49,31 +49,20 @@ class FixtureModel(BaseHTTPRequestHandler):
             )) + "\n\n").encode())
             self.wfile.flush()
 
-        base = dict(id=f"resp_{task}", object="response", created_at=int(time.time()),
-                    model=req.get("model", "fixture"), error=None, incomplete_details=None)
-        event("response.created", response=dict(base, status="in_progress", output=[]))
-        if tool and not called:
-            item = dict(type="function_call", id=f"fc_{task}", call_id=f"call_{task}",
-                        name=tool, arguments="{}", status="completed")
-            if namespace:
-                item["namespace"] = namespace
-            event("response.output_item.added", output_index=0, item=dict(item, arguments="", status="in_progress"))
-            event("response.function_call_arguments.delta", item_id=item["id"], output_index=0, delta="{}")
-            event("response.function_call_arguments.done", item_id=item["id"], output_index=0, arguments="{}")
-        else:
-            part = dict(type="output_text", text="NATIVE_CODEX_FIXTURE_REPLY", annotations=[])
-            item = dict(type="message", id=f"msg_{task}", role="assistant", status="completed", content=[part])
-            event("response.output_item.added", output_index=0, item=dict(item, status="in_progress", content=[]))
-            event("response.content_part.added", output_index=0, content_index=0, item_id=item["id"],
-                  part=dict(part, text=""))
-            event("response.output_text.delta", output_index=0, content_index=0, item_id=item["id"],
-                  delta=part["text"])
-            event("response.output_text.done", output_index=0, content_index=0, item_id=item["id"],
-                  text=part["text"])
-            event("response.content_part.done", output_index=0, content_index=0, item_id=item["id"], part=part)
-        event("response.output_item.done", output_index=0, item=item)
-        event("response.completed", response=dict(base, status="completed", output=[item],
-              usage=dict(input_tokens=1, output_tokens=1, total_tokens=2)))
+        response_id=f"resp_{task}"
+        event("response.created", response=dict(id=response_id))
+        if req.get("generate", True):
+            if tool and not called:
+                item = dict(type="function_call", call_id=f"call_{task}", name=tool, arguments="{}")
+                if namespace:
+                    item["namespace"] = namespace
+            else:
+                item = dict(type="message", id=f"msg_{task}", role="assistant",
+                            content=[dict(type="output_text", text="NATIVE_CODEX_FIXTURE_REPLY")])
+            event("response.output_item.done", item=item)
+        event("response.completed", response=dict(id=response_id, usage=dict(
+              input_tokens=1,input_tokens_details=None,
+              output_tokens=1,output_tokens_details=None,total_tokens=2)))
 
 MCP = r"""
 import json,sys
