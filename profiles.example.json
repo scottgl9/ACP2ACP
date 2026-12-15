@@ -1,0 +1,30 @@
+{
+  "pi": {
+    "harness": "pi",
+    "command": "/absolute/path/to/openma-pi-acp",
+    "args": [],
+    "workspace": "/absolute/path/to/disposable/pi-work",
+    "forward_env": ["PATH", "HOME", "PI_ACP_PI_PACKAGE_DIR", "PI_CODING_AGENT_DIR"]
+  },
+  "opencode": {
+    "harness": "opencode",
+    "command": "/absolute/path/to/opencode",
+    "args": ["acp"],
+    "workspace": "/absolute/path/to/disposable/opencode-work",
+    "forward_env": ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG"]
+  },
+  "codex": {
+    "harness": "codex",
+    "command": "/absolute/path/to/codex-acp-rust",
+    "args": [],
+    "workspace": "/absolute/path/to/disposable/codex-work",
+    "forward_env": ["PATH", "HOME", "CODEX_PATH", "CODEX_HOME"]
+  },
+  "claude-code": {
+    "harness": "claude-code",
+    "command": "/absolute/path/to/claude-acp-rust",
+    "args": [],
+    "workspace": "/absolute/path/to/disposable/claude-work",
+    "forward_env": ["PATH", "HOME", "CLAUDE_CODE_EXECUTABLE", "CLAUDE_CONFIG_DIR"]
+  }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "acp2acp"
+version = "0.1.0"
+edition = "2024"
+description = "Opt-in local ACP peer messaging prototype"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "acp2acp"
+path = "main.rs"
+
+[dependencies]
+agent-client-protocol = "=3.3.0"
+anyhow = "1"
+futures = "0.3"
+libc = "0.2"
+rusqlite = { version = "0.40", features = ["bundled"] }
+rmcp = { version = "=0.8.3", features = ["transport-io"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-util", "process", "net", "signal", "sync", "time"] }
+
+[dev-dependencies]
+rmcp = { version = "=0.8.3", features = ["client"] }
+tempfile = "3"
