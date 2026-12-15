@@ -17,6 +17,7 @@ use tokio::{
 const EXT: &str = "soulsteads.team";
 const SEND: &str = "_soulsteads/team/send";
 const DELIVER: &str = "_soulsteads/team/deliver";
+const LISTEN: &str = "_soulsteads/team/listen";
 const READY: &str = "_soulsteads/team/ready";
 const LIST: &str = "_soulsteads/team/list";
 const MAX_LINE: usize = 64 * 1024;
@@ -83,11 +84,7 @@ where
 enum Login {
     New,
     Legacy,
-    Team {
-        id: String,
-        hash: String,
-        receive: bool,
-    },
+    Team { id: String, hash: String },
 }
 
 #[derive(Clone)]
@@ -125,6 +122,8 @@ impl Router {
         let initialized = Arc::new(Notify::new());
         let s = inbox_state.clone();
         let n = initialized.clone();
+        let subscribed = Arc::new(Notify::new());
+        let signal = subscribed.clone();
         let router = self.clone();
         let pump = self.clone();
         Agent.builder().on_receive_request(
@@ -142,7 +141,7 @@ impl Router {
                             let hash=store::verifier(token);
                             let p=Policy::load(&router.policy).map_err(|_|denied())?;
                             if !p.authenticated(id,&hash) {return Err(denied());}
-                            *state=Login::Team{id:id.into(),hash,receive:ext["receive"]==true};
+                            *state=Login::Team{id:id.into(),hash};
                             output["_meta"]=json!({EXT:{"version":1}});
                         } else {
                             *state=Login::Legacy;
@@ -154,15 +153,17 @@ impl Router {
                     let answer=responder.respond_with_result(result);
                     if ok {n.notify_one();}
                     return answer;
-                } else if req.method==SEND || req.method==LIST || req.method==READY {
+                } else if req.method==SEND || req.method==LIST || req.method==READY || req.method==LISTEN {
                     let router=router.clone();
                     let auth=s.lock().ok().and_then(|state|match &*state {
                         Login::Team{id,hash,..}=>Some((id.clone(),hash.clone())), _=>None,
                     });
                     let Some((id,hash))=auth else {return responder.respond_with_error(denied());};
-                    tokio::task::spawn_blocking(move||{
+                    let subscribe=req.method==LISTEN;
+                    let result=tokio::task::spawn_blocking(move||{
                         let p=Policy::load(&router.policy).map_err(|_|denied())?;
                         if !p.authenticated(&id,&hash) {return Err(denied());}
+                        if req.method==LISTEN {return Ok(json!({"listening":true}));}
                         if req.method==LIST {return Ok(json!({"agents":p.directory(&id)}));}
                         if req.method==READY {
                             let sender=req.params["sender"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
@@ -173,7 +174,13 @@ impl Router {
                         let m=serde_json::from_value(req.params).map_err(|_|invalid())?;
                         let r=router.outbox.admit(&p,&id,m,store::now()).map_err(handling)?;
                         Ok(json!(r))
-                    }).await.unwrap_or_else(|_|Err(Error::internal_error()))
+                    }).await.unwrap_or_else(|_|Err(Error::internal_error()));
+                    if subscribe && result.is_ok() {
+                        let sent=responder.respond_with_result(result);
+                        signal.notify_one();
+                        return sent;
+                    }
+                    result
                 } else {Err(Error::method_not_found())};
                 responder.respond_with_result(result)
             }, agent_client_protocol::on_receive_request!(),
@@ -183,9 +190,14 @@ impl Router {
                 res=tokio::time::timeout(TIMEOUT, initialized.notified())=>if res.is_err(){return Ok(());},
             }
             let auth=inbox_state.lock().ok().and_then(|s|match &*s {
-                Login::Team{id,hash,receive:true}=>Some((id.clone(),hash.clone())), _=>None,
+                Login::Team{id,hash}=>Some((id.clone(),hash.clone())), _=>None,
             });
             if let Some((id,hash))=auth {
+                // The client confirms its initialize reply before subscribing.
+                tokio::select!{
+                    _=cx.incoming_closed()=>return Ok(()),
+                    _=subscribed.notified()=>{},
+                }
                 loop {
                     let (router,lookup_id,hash)=(pump.clone(),id.clone(),hash.clone());
                     let decision=tokio::task::spawn_blocking(move|| {
@@ -291,7 +303,7 @@ impl Peer {
         let peer = Self { cx, task };
         let mut init = json!({"protocolVersion":1});
         if let Some((id, token)) = credential {
-            init["_meta"] = json!({EXT:{"version":1,"id":id,"token":token,"receive":receive}});
+            init["_meta"] = json!({EXT:{"version":1,"id":id,"token":token}});
         }
         let response = peer.request("initialize", init).await?;
         ensure!(response["protocolVersion"] == 1, "not ACP v1");
@@ -300,6 +312,12 @@ impl Peer {
             "peer extension not negotiated"
         );
         negotiated.store(credential.is_some(), std::sync::atomic::Ordering::Release);
+        if receive && credential.is_some() {
+            ensure!(
+                peer.request(LISTEN, json!({})).await?["listening"] == true,
+                "peer delivery subscription rejected"
+            );
+        }
         Ok(peer)
     }
 
