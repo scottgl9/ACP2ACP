@@ -39,7 +39,8 @@ def delegate(server):
         }, 1)
         send("notifications/initialized", {})
         listed = send("tools/call", {"name": "list_peers", "arguments": {}}, 2)
-        assert next_peer in json.loads(listed["content"][0]["text"])
+        peers = json.loads(listed["content"][0]["text"])
+        assert next_peer in [p["id"] if isinstance(p, dict) else p for p in peers]
         queued = send("tools/call", {"name": "send_peer", "arguments": {
             "recipient": next_peer,
             "message_id": "from-" + role,

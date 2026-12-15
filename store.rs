@@ -21,6 +21,17 @@ pub enum Kind {
     Request,
     Reply,
     Update,
+    Clarification,
+    Feedback,
+}
+
+impl Kind {
+    pub fn is_question(&self) -> bool {
+        matches!(self, Self::Clarification | Self::Feedback)
+    }
+    pub fn starts_turn(&self) -> bool {
+        *self == Self::Request || self.is_question()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +74,8 @@ pub struct Receipt {
 pub struct AgentPolicy {
     pub team: String,
     pub token_sha256: String,
+    #[serde(default)]
+    pub description: String,
     #[serde(default)]
     pub allow: BTreeSet<String>,
 }
@@ -116,6 +129,7 @@ impl Policy {
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                 "invalid token verifier"
             );
+            ensure!(agent.description.len() <= 300, "peer description too long");
             ensure!(
                 agent
                     .allow
@@ -151,6 +165,13 @@ impl Policy {
     fn initiates(&self, a: &str, b: &str) -> bool {
         self.same_team(a, b) && self.agents.get(a).is_some_and(|p| p.allow.contains(b))
     }
+    pub fn peer_cards(&self, a: &str) -> Vec<serde_json::Value> {
+        self.agents
+            .iter()
+            .filter(|(id, _)| self.initiates(a, id))
+            .map(|(id, p)| serde_json::json!({"id":id,"description":p.description}))
+            .collect()
+    }
     pub fn directory(&self, a: &str) -> Vec<String> {
         self.agents
             .keys()
@@ -164,7 +185,7 @@ impl Policy {
 #[derive(Clone)]
 pub struct RouterStore(pub PathBuf);
 
-fn db(path: &Path) -> Result<Connection> {
+pub(crate) fn db(path: &Path) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(2))?;
     c.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")?;
@@ -242,6 +263,21 @@ impl RouterStore {
                         || policy.initiates(sender, &m.recipient),
                     "return route revoked"
                 );
+                if m.kind.is_question() {
+                    ensure!(
+                        parent.message.kind == Kind::Request
+                            && parent.message.delegated_from.is_some()
+                            && policy.initiates(&m.recipient, sender),
+                        "return route not allowed"
+                    );
+                }
+                if parent.message.kind.is_question() {
+                    ensure!(
+                        matches!(m.kind, Kind::Reply | Kind::Update)
+                            && policy.initiates(sender, &m.recipient),
+                        "return route not allowed"
+                    );
+                }
                 // A reply/update never starts a new worker turn. A request
                 // citing a parent still needs the sender's own forward grant.
                 if m.kind == Kind::Request {
@@ -293,6 +329,21 @@ impl RouterStore {
                 |r| r.get(0),
             )?;
             ensure!(n < 2, "delegation budget reached");
+        }
+        if m.kind.is_question() {
+            let kind = if m.kind == Kind::Clarification {
+                "clarification"
+            } else {
+                "feedback"
+            };
+            let existing: bool = t.query_row(
+                "SELECT EXISTS(SELECT 1 FROM routed WHERE sender=?1 AND recipient=?2
+                AND json_extract(envelope,'$.message.reply_to')=?3
+                AND json_extract(envelope,'$.message.kind')=?4)",
+                params![sender, m.recipient, m.reply_to, kind],
+                |r| r.get(0),
+            )?;
+            ensure!(!existing, "question budget reached");
         }
         let queued: i64 = t.query_row(
             "SELECT count(*) FROM routed WHERE recipient=?1 AND accepted=0",
@@ -353,7 +404,7 @@ impl RouterStore {
 #[derive(Clone)]
 pub struct Inbox {
     path: PathBuf,
-    owner: String,
+    pub(crate) owner: String,
 }
 
 impl Inbox {
@@ -431,24 +482,21 @@ pub struct WorkItem {
     pub reply: Option<Message>,
 }
 impl Inbox {
-    fn work_db(&self) -> Result<Connection> {
+    pub(crate) fn work_db(&self) -> Result<Connection> {
         let c = db(&self.path)?;
         c.execute_batch("CREATE TABLE IF NOT EXISTS work (
             sender TEXT NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL,
             source TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('running','ready','sent','attention')),
             reply TEXT, PRIMARY KEY(sender,id)
         );")?;
+        crate::coordination::schema(&c)?;
         Ok(c)
     }
 
     pub fn reserve(&self, at: u64) -> Result<Option<Delivery>> {
         let mut c = self.work_db()?;
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let busy: bool = t.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work WHERE status='running')",
-            [],
-            |r| r.get(0),
-        )?;
+        let busy: bool = t.query_row(crate::coordination::BUSY_SQL, [], |r| r.get(0))?;
         ensure!(!busy, "another task is running or needs recovery");
         let size: i64 = t.query_row("SELECT count(*) FROM work", [], |r| r.get(0))?;
         ensure!(size < MAX_RECORDS, "work ledger capacity reached");
@@ -459,7 +507,7 @@ impl Inbox {
                 ORDER BY i.rowid LIMIT 4096")?;
             for row in s.query_map([at as i64], |r| r.get::<_, String>(0))? {
                 let d: Delivery = serde_json::from_str(&row?)?;
-                if d.message.kind == Kind::Request {
+                if d.message.kind.starts_turn() {
                     selection = Some(d);
                     break;
                 }
@@ -481,6 +529,24 @@ impl Inbox {
     }
 
     pub fn finish(&self, d: &Delivery, text: Option<String>) -> Result<()> {
+        let mut c = self.work_db()?;
+        let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(ref draft) = text {
+            ensure!(
+                !draft.trim().is_empty() && draft.len() <= MAX_TEXT,
+                "invalid worker result"
+            );
+            let paused = t.execute(
+                "UPDATE work_wait SET phase='paused',draft=?1
+                WHERE sender=?2 AND id=?3 AND phase='planned' AND EXISTS(
+                SELECT 1 FROM work WHERE sender=?2 AND id=?3 AND owner=?4 AND status='running')",
+                params![draft, d.sender, d.message.message_id, self.owner],
+            )?;
+            if paused == 1 {
+                t.commit()?;
+                return Ok(());
+            }
+        }
         let (status, reply) = if let Some(text) = text {
             ensure!(
                 !text.trim().is_empty() && text.len() <= MAX_TEXT,
@@ -506,15 +572,21 @@ impl Inbox {
         } else {
             ("attention", None)
         };
-        let updated=self.work_db()?.execute("UPDATE work SET status=?1,reply=?2 WHERE sender=?3 AND id=?4 AND owner=?5 AND status='running'",
+        let updated=t.execute("UPDATE work SET status=?1,reply=?2 WHERE sender=?3 AND id=?4 AND owner=?5 AND status='running'",
            params![status,reply,d.sender,d.message.message_id,self.owner])?;
         ensure!(updated == 1, "task is not running");
+        t.execute(
+            "UPDATE work_wait SET phase='done' WHERE sender=?1 AND id=?2",
+            params![d.sender, d.message.message_id],
+        )?;
+        t.commit()?;
         Ok(())
     }
 
     pub fn work(&self) -> Result<Vec<WorkItem>> {
         let c = self.work_db()?;
-        let mut s = c.prepare("SELECT source,status,reply FROM work ORDER BY rowid")?;
+        let mut s = c.prepare("SELECT w.source,CASE WHEN w.status='running' AND p.phase='paused' THEN 'waiting' ELSE w.status END,w.reply
+            FROM work w LEFT JOIN work_wait p ON p.sender=w.sender AND p.id=w.id ORDER BY w.rowid")?;
         s.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -535,7 +607,8 @@ impl Inbox {
 
     pub fn is_running(&self, d: &Delivery) -> Result<bool> {
         let c = self.work_db()?;
-        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM work WHERE sender=?1 AND id=?2 AND owner=?3 AND status='running')",
+        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM work WHERE sender=?1 AND id=?2 AND owner=?3 AND status='running'
+            AND NOT EXISTS(SELECT 1 FROM work_wait p WHERE p.sender=work.sender AND p.id=work.id AND p.phase='paused'))",
             params![d.sender,d.message.message_id,self.owner],|r|r.get(0))?)
     }
 

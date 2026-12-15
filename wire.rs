@@ -17,6 +17,8 @@ use tokio::{
 const EXT: &str = "soulsteads.team";
 const SEND: &str = "_soulsteads/team/send";
 const DELIVER: &str = "_soulsteads/team/deliver";
+const QUESTION_CONTEXT: &str = "_soulsteads/team/question_context";
+const CHILDREN: &str = "_soulsteads/team/children";
 const LISTEN: &str = "_soulsteads/team/listen";
 const READY: &str = "_soulsteads/team/ready";
 const LIST: &str = "_soulsteads/team/list";
@@ -153,7 +155,7 @@ impl Router {
                     let answer=responder.respond_with_result(result);
                     if ok {n.notify_one();}
                     return answer;
-                } else if req.method==SEND || req.method==LIST || req.method==READY || req.method==LISTEN {
+                } else if req.method==SEND || req.method==LIST || req.method==READY || req.method==LISTEN || req.method==CHILDREN || req.method==QUESTION_CONTEXT {
                     let router=router.clone();
                     let auth=s.lock().ok().and_then(|state|match &*state {
                         Login::Team{id,hash,..}=>Some((id.clone(),hash.clone())), _=>None,
@@ -164,7 +166,17 @@ impl Router {
                         let p=Policy::load(&router.policy).map_err(|_|denied())?;
                         if !p.authenticated(&id,&hash) {return Err(denied());}
                         if req.method==LISTEN {return Ok(json!({"listening":true}));}
-                        if req.method==LIST {return Ok(json!({"agents":p.directory(&id)}));}
+                        if req.method==LIST {return Ok(json!({"agents":p.directory(&id),"peers":p.peer_cards(&id)}));}
+                        if req.method==QUESTION_CONTEXT {
+                            let sender=req.params["sender"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
+                            let key=req.params["id"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
+                            return router.outbox.question_context(&id,sender,key,store::now()).map_err(handling);
+                        }
+                        if req.method==CHILDREN {
+                            let parent=serde_json::from_value(req.params["parent"].clone()).map_err(|_|invalid())?;
+                            let ids=serde_json::from_value::<Vec<String>>(req.params["ids"].clone()).map_err(|_|invalid())?;
+                            return Ok(json!(router.outbox.children(&p,&id,&parent,&ids,store::now()).map_err(handling)?));
+                        }
                         if req.method==READY {
                             let sender=req.params["sender"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
                             let key=req.params["id"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
@@ -339,6 +351,29 @@ impl Peer {
         Ok(serde_json::from_value(
             self.request(LIST, json!({})).await?["agents"].clone(),
         )?)
+    }
+    pub async fn peer_cards(&self) -> Result<Value> {
+        let value = self.request(LIST, json!({})).await?;
+        Ok(value
+            .get("peers")
+            .cloned()
+            .unwrap_or_else(|| value["agents"].clone()))
+    }
+    pub async fn question_context(&self, d: &Delivery) -> Result<Value> {
+        self.request(
+            QUESTION_CONTEXT,
+            json!({"sender":d.sender,"id":d.message.message_id}),
+        )
+        .await
+    }
+    pub async fn child_handles(
+        &self,
+        source: &Delivery,
+        ids: &[String],
+    ) -> Result<Vec<crate::coordination::Child>> {
+        Ok(serde_json::from_value(self.request(CHILDREN,json!({
+            "parent":{"sender":source.sender,"message_id":source.message.message_id},"ids":ids
+        })).await?)?)
     }
     pub async fn ready(&self, d: &Delivery) -> Result<bool> {
         Ok(self

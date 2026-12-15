@@ -107,7 +107,7 @@ async fn serve(dir: PathBuf) -> Result<()> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR\n  acp2acp work PEER INBOX_DIR\n  acp2acp run-once PEER INBOX_DIR WORKSPACE -- ABSOLUTE_HARNESS [ARGS...]\n  acp2acp publish SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp agent SOCKET PEER TOKEN_FILE INBOX_DIR PROFILE.json"
+    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp ask SOCKET PEER TOKEN_FILE RECIPIENT < TASK.txt\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR\n  acp2acp work PEER INBOX_DIR\n  acp2acp run-once PEER INBOX_DIR WORKSPACE -- ABSOLUTE_HARNESS [ARGS...]\n  acp2acp publish SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp agent SOCKET PEER TOKEN_FILE INBOX_DIR PROFILE.json"
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -132,6 +132,29 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&inbox.messages(store::now())?)?
             );
         }
+        ["ask", socket, peer, token, recipient] => {
+            let text = read_bounded(std::io::stdin(), 8192)?;
+            ensure!(!text.trim().is_empty(), "task text is required");
+            let id = uuid::Uuid::new_v4().to_string();
+            let message = Message {
+                message_id: id.clone(),
+                conversation_id: id.clone(),
+                recipient: (*recipient).into(),
+                kind: store::Kind::Request,
+                reply_to: None,
+                delegated_from: None,
+                text,
+                expires_at: store::now() + 3600,
+            };
+            let t = secret(Path::new(token))?;
+            let p =
+                Peer::connect(UnixStream::connect(socket).await?, Some((peer, &t)), None).await?;
+            let receipt = p.send(&message).await?;
+            println!(
+                "{}",
+                serde_json::json!({"coordinator":recipient,"conversation_id":id,"receipt":receipt})
+            );
+        }
         ["list" | "send", socket, peer, token] => {
             let t = secret(Path::new(token))?;
             let p =
@@ -153,8 +176,17 @@ async fn main() -> Result<()> {
             )
             .await?
         }
-        ["team-tool", socket, id, token, dir, sender, mid] => {
-            agent::mcp(socket, id, Path::new(token), Path::new(dir), sender, mid).await?
+        ["team-tool", socket, id, token, dir, sender, mid, generation] => {
+            agent::mcp(
+                socket,
+                id,
+                Path::new(token),
+                Path::new(dir),
+                sender,
+                mid,
+                generation.parse()?,
+            )
+            .await?
         }
         ["work", peer, dir] => {
             private_dir(Path::new(dir))?;

@@ -381,7 +381,7 @@ async fn four_profile_peers_delegate_via_mcp_and_acp() -> Result<()> {
         });
         let c = ().serve(client).await?;
         let tools = c.list_tools(Default::default()).await?.tools;
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 4);
         let args = json!({"recipient":fixture_ids[(i+1)%4],"message_id":format!("leg{i}"),"text":"Check synthetic note"});
         let q = CallToolRequestParam {
             name: "send_peer".into(),
@@ -467,5 +467,238 @@ async fn all_twelve_directed_harness_pairs_deliver_to_the_intended_peer() -> Res
         drop(p);
         let _ = h.await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_addressed_agent_coordinates_and_answers_questions_while_waiting() -> Result<()> {
+    use rmcp::{ServiceExt, model::CallToolRequestParam};
+    use std::sync::Arc;
+    for (owner, ot, helper, ht) in [
+        ("writer", WRITER, "reviewer", REVIEWER),
+        ("reviewer", REVIEWER, "writer", WRITER),
+    ] {
+        let f = Fixture::new()?;
+        let mut p = policy(f.t.path());
+        p["agents"]["checker"]["allow"] = json!([owner]);
+        p["agents"][owner]["allow"] = json!([helper]);
+        p["agents"][helper]["allow"] = json!([]);
+        p["agents"][helper]["description"] =
+            json!("Good at checking examples and explaining ambiguity");
+        install(&f.router.policy, &p)?;
+        let (wire, ow) = f.link();
+        let oi = f.inbox(owner)?;
+        let o = Arc::new(Peer::connect(wire, Some((owner, ot)), Some(oi.clone())).await?);
+        let (wire, hw) = f.link();
+        let hi = f.inbox(helper)?;
+        let h = Arc::new(Peer::connect(wire, Some((helper, ht)), Some(hi.clone())).await?);
+        let (wire, uw) = f.link();
+        let ui = f.inbox("checker")?;
+        let u = Peer::connect(wire, Some(("checker", CHECKER)), Some(ui.clone())).await?;
+        let at = store::now();
+        let mut brief = msg("original", owner, at);
+        brief.text = "Check the documentation for clear setup instructions.".into();
+        u.send(&brief).await?;
+        let root = delivered(&oi, "original").await?;
+        wait(|| {
+            Ok(f.router
+                .outbox
+                .ready_for(owner, &root.sender, &root.message.message_id, store::now())?
+                .then_some(()))
+        })
+        .await?;
+        assert_eq!(oi.reserve(at)?, Some(root.clone()));
+
+        let (srv, cli) = tokio::io::duplex(16384);
+        let tools = crate::team_mcp::TeamTools::new(o.clone(), root.clone(), oi.clone());
+        let os = tokio::spawn(async move {
+            tools.serve(srv).await?.waiting().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let c = ().serve(cli).await?;
+        let call = |name: &'static str, args: Value| CallToolRequestParam {
+            name: name.into(),
+            arguments: args.as_object().cloned(),
+        };
+        let directory = o.peer_cards().await?;
+        assert_eq!(directory[0]["id"], helper);
+        assert!(
+            directory[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("checking examples")
+        );
+        c.call_tool(call("send_peer",json!({"recipient":helper,"message_id":"check-example","text":"Review the installation example."}))).await?;
+        c.call_tool(call(
+            "wait_for_peers",
+            json!({"request_ids":["check-example"],"timeout_seconds":20}),
+        ))
+        .await?;
+        oi.finish(&root, Some("Waiting on a teammate".into()))?;
+        assert_eq!(oi.work()?[0].status, "waiting");
+        assert!(!oi.active_generation(&root, 0)?);
+        assert!(oi.work()?[0].reply.is_none());
+        c.cancel().await?;
+        os.await??;
+
+        let child = delivered(&hi, "check-example").await?;
+        wait(|| {
+            Ok(f.router
+                .outbox
+                .ready_for(
+                    helper,
+                    &child.sender,
+                    &child.message.message_id,
+                    store::now(),
+                )?
+                .then_some(()))
+        })
+        .await?;
+        assert_eq!(hi.reserve(at)?, Some(child.clone()));
+        assert!(h.list().await?.is_empty()); // No standing reverse grant.
+        let (srv, cli) = tokio::io::duplex(16384);
+        let tools = crate::team_mcp::TeamTools::new(h.clone(), child.clone(), hi.clone());
+        let hs = tokio::spawn(async move {
+            tools.serve(srv).await?.waiting().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let ch = ().serve(cli).await?;
+        ch.call_tool(call(
+            "ask_assigner",
+            json!({"message_id":"q1","kind":"clarification","text":"Which OS matters?"}),
+        ))
+        .await?;
+        ch.call_tool(call(
+            "ask_assigner",
+            json!({"message_id":"q2","kind":"feedback","text":"Would a short table work?"}),
+        ))
+        .await?;
+        let q=ch.call_tool(call("ask_assigner",json!({"message_id":"extra","kind":"clarification","text":"Unbounded second question?"}))).await;
+        assert!(q.is_err() || q?.is_error == Some(true));
+        ch.call_tool(call(
+            "wait_for_peers",
+            json!({"request_ids":["q1","q2"],"timeout_seconds":15}),
+        ))
+        .await?;
+        hi.finish(
+            &child,
+            Some("Waiting for clarification and draft feedback".into()),
+        )?;
+        ch.cancel().await?;
+        hs.await??;
+        for (qid, kind, text) in [
+            ("q1", Kind::Clarification, "Focus on Linux."),
+            ("q2", Kind::Feedback, "The table is good."),
+        ] {
+            let q = delivered(&oi, qid).await?;
+            assert_eq!(q.message.kind, kind);
+            let qclaim = oi.reserve(at)?.unwrap();
+            assert_eq!(qclaim, q);
+            wait(|| {
+                Ok(f.router
+                    .outbox
+                    .ready_for(owner, &q.sender, &q.message.message_id, store::now())?
+                    .then_some(()))
+            })
+            .await?;
+            let ctx = o.question_context(&q).await?;
+            assert_eq!(ctx["asked_by"], helper);
+            assert_eq!(ctx["original_task"], brief.text);
+            assert_eq!(ctx["delegated_task"], "Review the installation example.");
+            oi.finish(&q, Some(text.into()))?;
+            let answer = oi
+                .work()?
+                .into_iter()
+                .find(|x| x.source == q)
+                .unwrap()
+                .reply
+                .unwrap();
+            o.send(&answer).await?;
+            oi.sent(&q)?;
+        }
+        let next = wait(|| hi.reserve_continuation(store::now())).await?;
+        assert_eq!(next.task, child);
+        assert_eq!(next.answers.len(), 2);
+        assert!(next.prompt()?.contains("Focus on Linux."));
+        assert!(next.prompt()?.contains("The table is good."));
+        assert!(!hi.active_generation(&child, 0)?);
+        assert!(hi.active_generation(&child, 1)?);
+        assert!(hi.reserve_continuation(at).is_err()); // No parallel second continuation.
+        hi.finish(
+            &child,
+            Some("The Linux setup example is ready for the table.".into()),
+        )?;
+        let reply = hi.work()?[0].reply.clone().unwrap();
+        h.send(&reply).await?;
+        let resumed = wait(|| oi.reserve_continuation(store::now())).await?;
+        assert_eq!(resumed.task, root);
+        assert!(resumed.prompt()?.contains("Linux setup example"));
+        oi.finish(
+            &root,
+            Some("Final result: show a Linux setup table.".into()),
+        )?;
+        let summary = oi
+            .work()?
+            .into_iter()
+            .find(|x| x.source == root)
+            .unwrap()
+            .reply
+            .unwrap();
+        o.send(&summary).await?;
+        let final_answer = delivered(&ui, &summary.message_id).await?;
+        assert_eq!(final_answer.sender, owner);
+        assert_eq!(final_answer.message.reply_to.as_deref(), Some("original"));
+        drop(h);
+        drop(o);
+        drop(u);
+        let _ = ow.await?;
+        let _ = hw.await?;
+        let _ = uw.await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn waiting_is_durable_ignores_wrong_sender_and_resumes_once_on_timeout() -> Result<()> {
+    let f = Fixture::new()?;
+    let at = store::now();
+    let w = f.inbox("writer")?;
+    let root = Delivery {
+        sender: "checker".into(),
+        message: msg("task", "writer", at),
+        hops: 0,
+    };
+    w.accept(&root, at)?;
+    assert_eq!(w.reserve(at)?, Some(root.clone()));
+    w.plan_wait(
+        &root,
+        &[crate::coordination::Child {
+            id: "delegate".into(),
+            recipient: "reviewer".into(),
+        }],
+        5,
+        at,
+    )?;
+    w.finish(&root, Some("Draft".into()))?;
+    let w = f.inbox("writer")?;
+    let mut wrong = msg("unrelated", "writer", at);
+    wrong.reply_to = Some("delegate".into());
+    wrong.kind = Kind::Reply;
+    w.accept(
+        &Delivery {
+            sender: "stranger".into(),
+            message: wrong,
+            hops: 1,
+        },
+        at,
+    )?;
+    assert!(w.reserve_continuation(at + 4)?.is_none());
+    let resumed = w.reserve_continuation(at + 5)?.unwrap();
+    assert_eq!(resumed.task, root);
+    assert!(resumed.answers.is_empty());
+    assert_eq!(resumed.missing[0].recipient, "reviewer");
+    assert!(f.inbox("writer")?.reserve_continuation(at + 6).is_err());
+    w.finish(&root, Some("Reviewer timed out.".into()))?;
+    assert!(w.reserve_continuation(at + 7)?.is_none());
     Ok(())
 }

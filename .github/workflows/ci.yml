@@ -20,6 +20,7 @@ jobs:
       - run: rustup run stable cargo build --locked
       - run: bash demo.sh
       - run: bash demo-four.sh
+      - run: bash demo-coordinate.sh
   native-codex:
     name: Native Codex ACP session and MCP discovery
     runs-on: macos-latest

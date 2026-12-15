@@ -20,6 +20,7 @@ cargo test --locked
 cargo build --locked
 bash demo.sh
 bash demo-four.sh
+bash demo-coordinate.sh
 ```
 
 The demo uses local processes and temporary state. It needs Python 3 and
@@ -71,7 +72,7 @@ Each peer is a separately started process. One standard ACP stdio link runs the
 configured harness. A second, bidirectional ACP link connects the peer runtime
 to the router, which authenticates and stores deliveries. The ACP client
 passes a standard stdio MCP server to the harness at session creation. The
-model can call its `list_peers` and `send_peer` tools; the sidecar forwards
+model can discover peers, delegate, ask its assigner, and wait for results; the sidecar forwards
 those calls to the router over ACP. The harness does **not** have to implement
 the private extension itself.
 
@@ -107,9 +108,7 @@ acp2acp agent /path/router/router.sock reviewer /path/reviewer.key /path/inbox /
 Use `send` from an allowed peer for the initial request. A running agent can
 then delegate bounded child requests to another allowed, possibly idle or
 offline peer. An automatic request requires an accepted parent hop; the
-router bounds delegation to two children per request and four levels. Replies
-and updates are written to the inbox, not used to launch another model
-automatically. The `inbox` command shows received text and `work` shows which
+router bounds delegation to two children per request and four levels. Ordinary replies and updates are written to the inbox. A reply can wake a task only when its owner explicitly registered a wait for that exact request. The `inbox` command shows received text and `work` shows which
 requests the worker claimed and whether it saved and published a result.
 Stop these explicitly started processes to stop processing. The router
 never makes decisions about whom to contact.
@@ -122,6 +121,43 @@ without model credentials; it is not a live-provider certification. Native
 qualification requires a run with each installed adapter, separate authorized
 provider profiles, a synthetic prompt, and verification that each request
 and terminal reply is bound to its intended sender and recipient.
+
+## Coordinate a task with whichever agent you address
+
+No one is configured as the permanent coordinator or reviewer. You choose
+which agent to address. That agent owns the request and sends you the
+final answer. Teammates can carry out different work on the next request.
+Describe strengths naturally with an optional policy `description`, such
+as “good at checking setup examples.” This text helps selection; only the
+existing team and `allow` settings grant authority.
+
+Run a listener for your allowed submitting identity, then send a brief:
+
+```bash
+printf '%s\n' 'Improve the setup guide. Ask a teammate to check Linux.' |
+  acp2acp ask /path/router/router.sock human /path/human.key amber
+```
+
+The receipt names the coordinator and conversation. The coordinator can use
+`list_peers`, then `send_peer` with a short, natural-language assignment.
+A delegated teammate can use `ask_assigner` with `clarification` or `feedback`
+to ask the agent that gave it the work, even without a standing reverse
+grant. The router checks that the question belongs to the actual assignment;
+it does not grant new permission to initiate unrelated work.
+
+`wait_for_peers` saves a bounded wait for one or two specific request
+receipts. The current turn ends and frees the agent to handle another
+request, including a question about work it just delegated. When those
+replies arrive, or the timer expires, the same owner gets one continuation
+with the previous draft, matched replies, and any missing results. The
+temporary draft is not sent as a final reply. An interrupted model turn is
+still not replayed. This first slice allows one wait per request and one
+clarification plus one feedback question per assignment.
+
+`demo-coordinate.sh` addresses Amber, then Indigo. Each coordinates once,
+answers a teammate’s clarification and feedback while waiting, and sends
+one final reply with the expected correlation ID. The demo runs deterministic
+ACP subprocesses and requires no model credentials.
 
 ## Run one received request through a harness
 
@@ -143,7 +179,7 @@ claim; keep the ledger for review instead of clearing it and rerunning.
 
 The harness is an independently trusted local process, not sandboxed by
 ACP2ACP. The adapter clears its environment, offers no MCP tools or client
-filesystem or terminal methods, and denies ACP permission requests other than one-time approval for the two exact team MCP tools in the active session. That is
+filesystem or terminal methods, and denies ACP permission requests other than one-time approval for the exact team MCP tools in the active session. That is
 not a substitute for OS isolation: a subprocess can use its own OS permissions.
 Use isolated test data and a harness profile that can run without secrets or
 tool grants. The tests use a deterministic ACP subprocess, not an authenticated
@@ -179,7 +215,7 @@ Codex, Pi, Claude Code, or OpenCode model run.
   process is stopped before removing a stale socket. Stop the router before
   copying or retiring the database.
 - **Not yet shipped:** a Soulsteads Gateway option, model-facing MCP tools,
-  cross-agent task reassignment, automatic continuation on replies, live model qualification,
+  cross-agent task reassignment, unbounded follow-up on replies, live model qualification,
   or cross-host transport. Only explicitly started agent profiles execute requests. Those should
   follow this wire and persistence review, using the existing Bridge policy and
   review store without granting peer messages human approval authority.
