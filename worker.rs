@@ -46,7 +46,7 @@ fn permission(params: &Value, session: Option<&str>, team: bool) -> Value {
             o.len() == 2
                 && input["timeout_seconds"]
                     .as_u64()
-                    .is_some_and(|n| (5..=600).contains(&n))
+                    .is_some_and(|n| (5..=crate::coordination::MAX_WAIT_SECONDS).contains(&n))
                 && input["request_ids"].as_array().is_some_and(|ids| {
                     (1..=2).contains(&ids.len())
                         && ids
@@ -80,7 +80,16 @@ fn permission(params: &Value, session: Option<&str>, team: bool) -> Value {
 }
 
 pub async fn prompt(cwd: &Path, command: &Path, args: &[OsString], text: &str) -> Result<String> {
-    with_profile(cwd, command, args, text, &[], json!([])).await
+    with_profile(
+        cwd,
+        command,
+        args,
+        text,
+        &[],
+        json!([]),
+        Duration::from_secs(90),
+    )
+    .await
 }
 
 pub async fn with_profile(
@@ -90,6 +99,7 @@ pub async fn with_profile(
     text: &str,
     env: &[String],
     mcp: Value,
+    timeout: Duration,
 ) -> Result<String> {
     ensure!(
         cwd.is_absolute() && command.is_absolute(),
@@ -165,12 +175,12 @@ pub async fn with_profile(
             })
             .await
     });
-    let outcome=tokio::time::timeout(Duration::from_secs(90),async{
+    let outcome=tokio::time::timeout(timeout,async{
         let c=rx.await?;
         let init=rpc(&c,"initialize",json!({"protocolVersion":1,"clientCapabilities":{}})).await?;
         ensure!(init["protocolVersion"]==1,"harness did not negotiate ACP v1");
         let session=rpc(&c,"session/new",json!({"cwd":cwd,"mcpServers":mcp})).await?;
-        let scope=if team {"If the task needs an approved teammate, choose approved teammates using list_peers, describe the work naturally in send_peer, ask your assigner for clarification or feedback with ask_assigner when needed, and use wait_for_peers after queuing if you need the results. These are the only team tools (use your harness’s tool discovery if needed). A queued receipt is not an answer. End your turn after registering a wait. On a resumed turn combine its results and do not delegate again."}
+        let scope=if team {"If the task needs an approved teammate, choose approved teammates using list_peers, describe the work naturally in send_peer, ask your assigner for clarification or feedback with ask_assigner when needed, and use wait_for_peers after queuing if you need the results. These are the only team tools (use your harness’s tool discovery if needed). A queued receipt is not an answer. End your turn after registering a wait. On a resumed turn use the saved results and remaining stage budget; never repeat a completed request."}
             else {"Do not use tools."};
         let id=session["sessionId"].as_str().context("harness did not supply a session id")?;
         *active.lock().map_err(|_|anyhow::anyhow!("harness session unavailable"))?=Some(id.to_owned());

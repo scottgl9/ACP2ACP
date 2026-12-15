@@ -40,6 +40,15 @@ def with_tools(server, work):
         p.stdin.close()
         p.wait(timeout=4)
 
+def long_stage(round_number):
+    def dispatch(tool):
+        mid=f"long-round-{round_number}"
+        tool("send_peer", dict(recipient=teammate, message_id=mid,
+                               text=f"LONG_STAGE {round_number}: compare the examples."))
+        tool("wait_for_peers", dict(request_ids=[mid], timeout_seconds=45))
+        return f"STAGE_DRAFT {round_number}"
+    return with_tools(mcp, dispatch)
+
 def respond(prompt):
     if "asked_by" in prompt and "delegated_task" in prompt:
         assert "PRIMARY" in prompt and "DETAIL" in prompt
@@ -50,6 +59,15 @@ def respond(prompt):
     if "peer_results" in prompt and "missing_results" in prompt:
         payload = json.loads(prompt.rsplit("\n", 1)[1])
         assert not payload["missing_results"], payload
+        if payload["original_task"].startswith("PRIMARY LONG"):
+            round_number=3-payload["remaining_waits"]
+            assert len(payload["previous_stages"])==round_number-1,payload
+            for j,stage in enumerate(payload["previous_stages"],1):
+                assert any(f"LONG_EVIDENCE {j}" in a["text"] for a in stage["answers"]),payload
+            assert any(f"LONG_EVIDENCE {round_number}" in a["text"] for a in payload["peer_results"]),payload
+            if round_number<3:
+                return long_stage(round_number+1)
+            return "FINAL_LONG: incorporated all three checkpoints"
         if payload["original_task"].startswith("PRIMARY"):
             assert any("HELPER_RESULT" in x["text"] for x in payload["peer_results"]), payload
             return f"FINAL_{owner}: coordinated Linux guidance with a short table"
@@ -57,6 +75,12 @@ def respond(prompt):
         assert any("Use Linux" in x["text"] for x in payload["peer_results"]), payload
         assert any("Keep the short table" in x["text"] for x in payload["peer_results"]), payload
         return f"HELPER_RESULT_{owner}: Linux with a table"
+
+    if "PRIMARY LONG" in prompt:
+        return long_stage(1)
+    if "LONG_STAGE" in prompt:
+        n=prompt.split("LONG_STAGE ",1)[1].split(":",1)[0]
+        return f"LONG_EVIDENCE {n}: examples checked"
 
     def dispatch(tool):
         if "PRIMARY" in prompt:

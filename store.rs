@@ -328,7 +328,25 @@ impl RouterStore {
                 params![sender, parent.sender, parent.message_id],
                 |r| r.get(0),
             )?;
-            ensure!(n < 2, "delegation budget reached");
+            ensure!(n < 6, "delegation budget reached");
+            let actor = policy.agents.get(sender).context("no sender policy")?;
+            let members = serde_json::to_string(
+                &policy
+                    .agents
+                    .iter()
+                    .filter(|(_, a)| a.team == actor.team)
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>(),
+            )?;
+            let task_nodes: i64 = t.query_row(
+                "SELECT count(*) FROM routed
+                WHERE json_extract(envelope,'$.message.conversation_id')=?1
+                AND json_extract(envelope,'$.message.kind')='request'
+                AND sender IN(SELECT value FROM json_each(?2))",
+                params![m.conversation_id, members],
+                |r| r.get(0),
+            )?;
+            ensure!(task_nodes < 32, "team conversation budget reached");
         }
         if m.kind.is_question() {
             let kind = if m.kind == Kind::Clarification {
@@ -529,8 +547,16 @@ impl Inbox {
     }
 
     pub fn finish(&self, d: &Delivery, text: Option<String>) -> Result<()> {
+        self.finish_turn(d, 0, text)
+    }
+
+    pub fn finish_turn(&self, d: &Delivery, round: u8, text: Option<String>) -> Result<()> {
         let mut c = self.work_db()?;
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(
+            crate::coordination::active(&t, &self.owner, d, round)?,
+            "this native turn is no longer the active task generation"
+        );
         if let Some(ref draft) = text {
             ensure!(
                 !draft.trim().is_empty() && draft.len() <= MAX_TEXT,
@@ -543,6 +569,22 @@ impl Inbox {
                 params![draft, d.sender, d.message.message_id, self.owner],
             )?;
             if paused == 1 {
+                let deadline: i64 = t.query_row(
+                    "SELECT deadline FROM work_wait WHERE sender=?1 AND id=?2",
+                    params![d.sender, d.message.message_id],
+                    |r| r.get(0),
+                )?;
+                crate::coordination::enqueue_notice(
+                    &t,
+                    &self.owner,
+                    d,
+                    round,
+                    "waiting",
+                    format!(
+                        "Stage {} checkpoint saved. Waiting for teammate replies until Unix time {deadline}.",
+                        round + 1
+                    ),
+                )?;
                 t.commit()?;
                 return Ok(());
             }
@@ -572,6 +614,19 @@ impl Inbox {
         } else {
             ("attention", None)
         };
+        if status == "attention" {
+            crate::coordination::enqueue_notice(
+                &t,
+                &self.owner,
+                d,
+                round,
+                "attention",
+                format!(
+                    "Stage {} needs attention. I did not automatically rerun it.",
+                    round + 1
+                ),
+            )?;
+        }
         let updated=t.execute("UPDATE work SET status=?1,reply=?2 WHERE sender=?3 AND id=?4 AND owner=?5 AND status='running'",
            params![status,reply,d.sender,d.message.message_id,self.owner])?;
         ensure!(updated == 1, "task is not running");

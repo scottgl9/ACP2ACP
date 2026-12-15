@@ -107,7 +107,7 @@ async fn serve(dir: PathBuf) -> Result<()> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp ask SOCKET PEER TOKEN_FILE RECIPIENT < TASK.txt\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR\n  acp2acp work PEER INBOX_DIR\n  acp2acp run-once PEER INBOX_DIR WORKSPACE -- ABSOLUTE_HARNESS [ARGS...]\n  acp2acp publish SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp agent SOCKET PEER TOKEN_FILE INBOX_DIR PROFILE.json"
+    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp ask SOCKET PEER TOKEN_FILE RECIPIENT [--ttl-seconds N] < TASK.txt\n  acp2acp receipt SOCKET PEER TOKEN_FILE REQUEST_ID\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR\n  acp2acp work PEER INBOX_DIR\n  acp2acp run-once PEER INBOX_DIR WORKSPACE -- ABSOLUTE_HARNESS [ARGS...]\n  acp2acp publish SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp agent SOCKET PEER TOKEN_FILE INBOX_DIR PROFILE.json"
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -132,7 +132,16 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&inbox.messages(store::now())?)?
             );
         }
-        ["ask", socket, peer, token, recipient] => {
+        ["ask", socket, peer, token, recipient, options @ ..] => {
+            let ttl: u64 = match options {
+                [] => 3600,
+                ["--ttl-seconds", value] => value.parse().context("TTL must be seconds")?,
+                _ => bail!("use --ttl-seconds N after the recipient"),
+            };
+            ensure!(
+                (60..=86_400).contains(&ttl),
+                "TTL must be 60 to 86400 seconds"
+            );
             let text = read_bounded(std::io::stdin(), 8192)?;
             ensure!(!text.trim().is_empty(), "task text is required");
             let id = uuid::Uuid::new_v4().to_string();
@@ -144,7 +153,7 @@ async fn main() -> Result<()> {
                 reply_to: None,
                 delegated_from: None,
                 text,
-                expires_at: store::now() + 3600,
+                expires_at: store::now() + ttl,
             };
             let t = secret(Path::new(token))?;
             let p =
@@ -153,6 +162,15 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::json!({"coordinator":recipient,"conversation_id":id,"receipt":receipt})
+            );
+        }
+        ["receipt", socket, peer, token, id] => {
+            let t = secret(Path::new(token))?;
+            let p =
+                Peer::connect(UnixStream::connect(socket).await?, Some((peer, &t)), None).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&p.task_receipt(id).await?)?
             );
         }
         ["list" | "send", socket, peer, token] => {

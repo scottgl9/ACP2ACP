@@ -21,6 +21,7 @@ jobs:
       - run: bash demo.sh
       - run: bash demo-four.sh
       - run: bash demo-coordinate.sh
+      - run: bash demo-long-task.sh
   native-codex:
     name: Native Codex ACP session and MCP discovery
     runs-on: macos-latest

@@ -49,7 +49,7 @@ for owner in amber indigo; do
   complete=false
   for _ in {1..120}; do
     result="$("$BIN" inbox human "$DIR/human")"
-    if python3 -c 'import json,sys; a=json.loads(sys.argv[1]); key,owner=sys.argv[2:]; rows=[x for x in a if x["message"]["conversation_id"]==key]; sys.exit(not (len(rows)==1 and rows[0]["sender"]==owner and rows[0]["message"]["reply_to"]==key and rows[0]["message"]["text"].startswith("FINAL_"+owner)))' "$result" "$key" "$owner"; then
+    if python3 -c 'import json,sys; a=json.loads(sys.argv[1]); key,owner=sys.argv[2:]; rows=[x for x in a if x["message"]["conversation_id"]==key and x["message"]["kind"]=="reply"]; sys.exit(not (len(rows)==1 and rows[0]["sender"]==owner and rows[0]["message"]["reply_to"]==key and rows[0]["message"]["text"].startswith("FINAL_"+owner)))' "$result" "$key" "$owner"; then
       complete=true
       break
     fi

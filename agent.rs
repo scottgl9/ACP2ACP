@@ -26,6 +26,12 @@ struct Profile {
     #[serde(default)]
     forward_env: Vec<String>,
     workspace: PathBuf,
+    #[serde(default = "default_turn_timeout")]
+    turn_timeout_seconds: u64,
+}
+
+fn default_turn_timeout() -> u64 {
+    180
 }
 
 impl Profile {
@@ -52,6 +58,10 @@ impl Profile {
                     && k.bytes()
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')),
             "invalid profile arguments or environment names"
+        );
+        ensure!(
+            (15..=900).contains(&p.turn_timeout_seconds),
+            "turn_timeout_seconds must be 15 to 900"
         );
         super::private_dir(&p.workspace)?;
         Ok(p)
@@ -121,10 +131,15 @@ pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Pat
                     inbox.sent(&work.source)?;
                 }
             }
+            for update in inbox.notices(store::now())? {
+                if peer.send(&update).await.is_ok() {
+                    inbox.notice_sent(&update.message_id)?;
+                }
+            }
             let resumed = inbox.reserve_continuation(store::now())?;
             let next = if let Some(c) = resumed {
                 let prompt = c.prompt()?;
-                Some((c.task, prompt, 1))
+                Some((c.task, prompt, c.generation))
             } else {
                 inbox.reserve(store::now())?.map(|d| {
                     let prompt = d.message.text.clone();
@@ -150,6 +165,8 @@ pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Pat
                         prompt
                     };
                     let mcp = tool_config(socket, id, token, dir, &d, generation)?;
+                    let left = d.message.expires_at.saturating_sub(store::now());
+                    ensure!(left > 0, "task expired before native execution");
                     worker::with_profile(
                         &profile.workspace,
                         &profile.command,
@@ -157,6 +174,7 @@ pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Pat
                         &prompt,
                         &profile.forward_env,
                         mcp,
+                        Duration::from_secs(profile.turn_timeout_seconds.min(left)),
                     )
                     .await
                 };
@@ -166,7 +184,7 @@ pub async fn run(socket: &str, id: &str, token: &Path, dir: &Path, profile: &Pat
                     r=outcome=>r.ok(),
                 };
                 let ok = text.is_some();
-                inbox.finish(&d, text)?;
+                inbox.finish_turn(&d, generation, text)?;
                 if !ok {
                     eprintln!("A peer turn needs attention; no native prompt will be replayed.");
                 }

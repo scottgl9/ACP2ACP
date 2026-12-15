@@ -580,8 +580,9 @@ async fn the_addressed_agent_coordinates_and_answers_questions_while_waiting() -
             json!({"request_ids":["q1","q2"],"timeout_seconds":15}),
         ))
         .await?;
-        hi.finish(
+        hi.finish_turn(
             &child,
+            0,
             Some("Waiting for clarification and draft feedback".into()),
         )?;
         ch.cancel().await?;
@@ -624,8 +625,9 @@ async fn the_addressed_agent_coordinates_and_answers_questions_while_waiting() -
         assert!(!hi.active_generation(&child, 0)?);
         assert!(hi.active_generation(&child, 1)?);
         assert!(hi.reserve_continuation(at).is_err()); // No parallel second continuation.
-        hi.finish(
+        hi.finish_turn(
             &child,
+            next.generation,
             Some("The Linux setup example is ready for the table.".into()),
         )?;
         let reply = hi.work()?[0].reply.clone().unwrap();
@@ -633,8 +635,9 @@ async fn the_addressed_agent_coordinates_and_answers_questions_while_waiting() -
         let resumed = wait(|| oi.reserve_continuation(store::now())).await?;
         assert_eq!(resumed.task, root);
         assert!(resumed.prompt()?.contains("Linux setup example"));
-        oi.finish(
+        oi.finish_turn(
             &root,
+            resumed.generation,
             Some("Final result: show a Linux setup table.".into()),
         )?;
         let summary = oi
@@ -698,7 +701,130 @@ fn waiting_is_durable_ignores_wrong_sender_and_resumes_once_on_timeout() -> Resu
     assert!(resumed.answers.is_empty());
     assert_eq!(resumed.missing[0].recipient, "reviewer");
     assert!(f.inbox("writer")?.reserve_continuation(at + 6).is_err());
-    w.finish(&root, Some("Reviewer timed out.".into()))?;
+    w.finish_turn(
+        &root,
+        resumed.generation,
+        Some("Reviewer timed out.".into()),
+    )?;
     assert!(w.reserve_continuation(at + 7)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn checkpoints_survive_restarts_across_three_stages_and_reject_stale_turns() -> Result<()> {
+    use crate::coordination::{Child, MAX_WAITS};
+    let f = Fixture::new()?;
+    let at = store::now();
+    let d = Delivery {
+        sender: "checker".into(),
+        message: msg("long-task", "writer", at),
+        hops: 0,
+    };
+    f.inbox("writer")?.accept(&d, at)?;
+    assert_eq!(f.inbox("writer")?.reserve(at)?, Some(d.clone()));
+    for round in 0..MAX_WAITS {
+        let inbox = f.inbox("writer")?;
+        let handle = Child {
+            id: format!("phase-{round}"),
+            recipient: "reviewer".into(),
+        };
+        assert!(inbox.active_generation(&d, round)?);
+        if round > 0 {
+            assert!(!inbox.active_generation(&d, round - 1)?);
+            assert!(
+                inbox
+                    .finish_turn(&d, round - 1, Some("stale completion".into()))
+                    .is_err()
+            );
+            let old = Child {
+                id: "phase-0".into(),
+                recipient: "reviewer".into(),
+            };
+            assert!(inbox.plan_wait_for(&d, round, &[old], 5, at).is_err());
+        }
+        inbox.plan_wait_for(&d, round, std::slice::from_ref(&handle), 5, at)?;
+        inbox.finish_turn(&d, round, Some(format!("Draft phase {round}")))?;
+        let notice = inbox.notices(at)?.pop().unwrap();
+        assert!(notice.text.contains(&format!("Stage {}", round + 1)));
+        let restarted = f.inbox("writer")?;
+        assert_eq!(restarted.notices(at)?, [notice.clone()]);
+        restarted.notice_sent(&notice.message_id)?;
+        assert!(restarted.reserve_continuation(at)?.is_none());
+        let mut reply = msg(&format!("result-{round}"), "writer", at);
+        reply.kind = Kind::Reply;
+        reply.reply_to = Some(handle.id);
+        reply.text = format!("Separate proof {round}");
+        restarted.accept(
+            &Delivery {
+                sender: "reviewer".into(),
+                message: reply,
+                hops: 1,
+            },
+            at,
+        )?;
+        let c = restarted.reserve_continuation(at)?.unwrap();
+        assert_eq!(c.generation, round + 1);
+        assert_eq!(c.history.len(), usize::from(round));
+        assert_eq!(c.answers.len(), 1);
+        for old in 0..=round {
+            assert!(c.prompt()?.contains(&format!("Separate proof {old}")));
+        }
+        assert!(f.inbox("writer")?.reserve_continuation(at).is_err());
+        // No terminal reply exists during these suspended or active stages.
+        assert!(restarted.work()?[0].reply.is_none());
+    }
+    let inbox = f.inbox("writer")?;
+    let extra = Child {
+        id: "too-many".into(),
+        recipient: "reviewer".into(),
+    };
+    assert!(inbox.plan_wait_for(&d, MAX_WAITS, &[extra], 5, at).is_err());
+    inbox.finish_turn(
+        &d,
+        MAX_WAITS,
+        Some("Final result uses all three checkpoints.".into()),
+    )?;
+    assert_eq!(inbox.work()?[0].status, "ready");
+    assert!(inbox.notices(at)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn task_receipt_is_visible_only_to_its_original_requester() -> Result<()> {
+    let f = Fixture::new()?;
+    let at = store::now();
+    let p = Policy::load(&f.router.policy)?;
+    let o = &f.router.outbox;
+    let d = msg("track-me", "reviewer", at);
+    o.admit(&p, "writer", d.clone(), at)?;
+    assert_eq!(
+        o.task_receipt("writer", &d.message_id, at)?["delivery_state"],
+        "queued"
+    );
+    assert!(o.task_receipt("reviewer", &d.message_id, at).is_err());
+    o.acknowledge("reviewer", &o.next(&p, "reviewer", at)?.unwrap())?;
+    let mut update = msg("checkpoint", "writer", at);
+    update.kind = Kind::Update;
+    update.reply_to = Some(d.message_id.clone());
+    o.admit(&p, "reviewer", update, at)?;
+    let receipt = o.task_receipt("writer", &d.message_id, at)?;
+    assert_eq!(receipt["delivery_state"], "accepted");
+    assert_eq!(receipt["updates"].as_array().unwrap().len(), 1);
+    assert!(receipt.get("text").is_none());
+    let mut last = msg("terminal", "writer", at);
+    last.kind = Kind::Reply;
+    last.reply_to = Some(d.message_id.clone());
+    o.admit(&p, "reviewer", last, at)?;
+    assert_eq!(
+        o.task_receipt("writer", &d.message_id, at)?["delivery_state"],
+        "reply_queued"
+    );
+    while let Some(accept) = o.next(&p, "writer", at)? {
+        o.acknowledge("writer", &accept)?;
+    }
+    assert_eq!(
+        o.task_receipt("writer", &d.message_id, at)?["delivery_state"],
+        "reply_delivered"
+    );
     Ok(())
 }

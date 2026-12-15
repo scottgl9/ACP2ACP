@@ -21,6 +21,7 @@ cargo build --locked
 bash demo.sh
 bash demo-four.sh
 bash demo-coordinate.sh
+bash demo-long-task.sh
 ```
 
 The demo uses local processes and temporary state. It needs Python 3 and
@@ -108,7 +109,7 @@ acp2acp agent /path/router/router.sock reviewer /path/reviewer.key /path/inbox /
 Use `send` from an allowed peer for the initial request. A running agent can
 then delegate bounded child requests to another allowed, possibly idle or
 offline peer. An automatic request requires an accepted parent hop; the
-router bounds delegation to two children per request and four levels. Ordinary replies and updates are written to the inbox. A reply can wake a task only when its owner explicitly registered a wait for that exact request. The `inbox` command shows received text and `work` shows which
+router bounds delegation to six children per request, four levels, and 32 request records per team conversation. Ordinary replies and updates are written to the inbox. A reply can wake a task only when its owner explicitly registered a wait for that exact request. The `inbox` command shows received text and `work` shows which
 requests the worker claimed and whether it saved and published a result.
 Stop these explicitly started processes to stop processing. The router
 never makes decisions about whom to contact.
@@ -149,15 +150,39 @@ it does not grant new permission to initiate unrelated work.
 receipts. The current turn ends and frees the agent to handle another
 request, including a question about work it just delegated. When those
 replies arrive, or the timer expires, the same owner gets one continuation
-with the previous draft, matched replies, and any missing results. The
+with earlier checkpoints, the previous draft, matched replies, and any missing results. The
 temporary draft is not sent as a final reply. An interrupted model turn is
-still not replayed. This first slice allows one wait per request and one
-clarification plus one feedback question per assignment.
+still not replayed. Each request can pause up to three times. Each stage waits for one or two specific receipts, for up to 30 minutes. A delegated assignment still permits one clarification and one feedback question.
 
 `demo-coordinate.sh` addresses Amber, then Indigo. Each coordinates once,
 answers a teammate’s clarification and feedback while waiting, and sends
 one final reply with the expected correlation ID. The demo runs deterministic
 ACP subprocesses and requires no model credentials.
+
+## Long-running work and restart recovery
+
+Use `ask … --ttl-seconds 21600` for a six-hour task (default one hour,
+maximum 24 hours). A profile may set `turn_timeout_seconds` from 15 to 900
+(default 180); a single native turn never runs past the task expiration.
+Long tasks should use bounded stages rather than a single blocking prompt.
+
+Each completed wait saves the draft, the matched replies, and any missing
+results. The coordinator can use those checkpoints for another stage after
+restarting. Each pause also queues a short checkpoint update with a stable
+delivery ID. Inspect that message traffic with:
+
+```bash
+acp2acp receipt /path/router/router.sock human /path/human.key REQUEST_ID
+```
+
+This reports delivery and checkpoint updates only for the original
+requester. It is not a shared task board, assignee tracker, or proof of an
+external action. If a native turn is interrupted mid-execution, ACP2ACP will
+not replay it. Only a deliberate wait between completed turns resumes.
+
+`demo-long-task.sh` holds a teammate offline, restarts the coordinator and
+router after checkpoint one, then verifies three distinct checkpoint updates
+and one final reply using deterministic ACP processes.
 
 ## Run one received request through a harness
 

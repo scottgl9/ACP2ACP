@@ -35,7 +35,7 @@ struct Delegate {
 struct Wait {
     /// IDs returned from send_peer for this task (one or two).
     request_ids: Vec<String>,
-    /// Seconds to wait for correlated replies, from 5 to 600.
+    /// Seconds to wait for correlated replies, from 5 to 1800.
     timeout_seconds: u64,
 }
 
@@ -111,7 +111,9 @@ impl TeamTools {
         Parameters(input): Parameters<Delegate>,
     ) -> Result<CallToolResult, McpError> {
         self.active()?;
-        if self.generation != 0 || self.source.message.kind.is_question() {
+        if self.generation >= crate::coordination::MAX_WAITS
+            || self.source.message.kind.is_question()
+        {
             return Err(tool_error("the continuation may only summarize results"));
         }
         let request = Message {
@@ -140,12 +142,12 @@ impl TeamTools {
         Parameters(wait): Parameters<Wait>,
     ) -> Result<CallToolResult, McpError> {
         self.active()?;
-        if self.generation != 0
+        if self.generation >= crate::coordination::MAX_WAITS
             || self.source.message.kind.is_question()
-            || !(5..=600).contains(&wait.timeout_seconds)
+            || !(5..=crate::coordination::MAX_WAIT_SECONDS).contains(&wait.timeout_seconds)
         {
             return Err(tool_error(
-                "wait is allowed only on the initial turn, for 5 to 600 seconds",
+                "wait budget exhausted or invalid delay; choose 5 to 1800 seconds",
             ));
         }
         let children = self
@@ -153,7 +155,7 @@ impl TeamTools {
             .child_handles(&self.source, &wait.request_ids)
             .await
             .map_err(|_| tool_error("select one or two accepted send receipts from this task"))?;
-        self.inbox.plan_wait(&self.source,&children,wait.timeout_seconds,crate::store::now())
+        self.inbox.plan_wait_for(&self.source,self.generation,&children,wait.timeout_seconds,crate::store::now())
             .map_err(|_|tool_error("wait registration refused; verify task expiration and whether you already registered a wait"))?;
         Ok(CallToolResult::success(vec![Content::text(
             "Wait saved. End this turn now; the runner will resume this task once. Do not claim results arrived yet.",
@@ -167,12 +169,12 @@ impl TeamTools {
         Parameters(q): Parameters<AskAssigner>,
     ) -> Result<CallToolResult, McpError> {
         self.active()?;
-        if self.generation != 0
+        if self.generation >= crate::coordination::MAX_WAITS
             || self.source.message.kind != Kind::Request
             || self.source.message.delegated_from.is_none()
         {
             return Err(tool_error(
-                "only the initial turn on a delegated task can ask its assigner",
+                "only a delegated task with stage budget remaining can ask its assigner",
             ));
         }
         let kind = match q.kind.as_str() {

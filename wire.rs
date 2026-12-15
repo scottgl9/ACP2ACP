@@ -17,6 +17,7 @@ use tokio::{
 const EXT: &str = "soulsteads.team";
 const SEND: &str = "_soulsteads/team/send";
 const DELIVER: &str = "_soulsteads/team/deliver";
+const TASK_RECEIPT: &str = "_soulsteads/team/task_receipt";
 const QUESTION_CONTEXT: &str = "_soulsteads/team/question_context";
 const CHILDREN: &str = "_soulsteads/team/children";
 const LISTEN: &str = "_soulsteads/team/listen";
@@ -155,7 +156,7 @@ impl Router {
                     let answer=responder.respond_with_result(result);
                     if ok {n.notify_one();}
                     return answer;
-                } else if req.method==SEND || req.method==LIST || req.method==READY || req.method==LISTEN || req.method==CHILDREN || req.method==QUESTION_CONTEXT {
+                } else if req.method==SEND || req.method==LIST || req.method==READY || req.method==LISTEN || req.method==CHILDREN || req.method==QUESTION_CONTEXT || req.method==TASK_RECEIPT {
                     let router=router.clone();
                     let auth=s.lock().ok().and_then(|state|match &*state {
                         Login::Team{id,hash,..}=>Some((id.clone(),hash.clone())), _=>None,
@@ -167,6 +168,10 @@ impl Router {
                         if !p.authenticated(&id,&hash) {return Err(denied());}
                         if req.method==LISTEN {return Ok(json!({"listening":true}));}
                         if req.method==LIST {return Ok(json!({"agents":p.directory(&id),"peers":p.peer_cards(&id)}));}
+                        if req.method==TASK_RECEIPT {
+                            let key=req.params["id"].as_str().filter(|v|store::valid_id(v)).ok_or_else(invalid)?;
+                            return router.outbox.task_receipt(&id,key,store::now()).map_err(handling);
+                        }
                         if req.method==QUESTION_CONTEXT {
                             let sender=req.params["sender"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
                             let key=req.params["id"].as_str().filter(|x|store::valid_id(x)).ok_or_else(invalid)?;
@@ -358,6 +363,9 @@ impl Peer {
             .get("peers")
             .cloned()
             .unwrap_or_else(|| value["agents"].clone()))
+    }
+    pub async fn task_receipt(&self, id: &str) -> Result<Value> {
+        self.request(TASK_RECEIPT, json!({"id":id})).await
     }
     pub async fn question_context(&self, d: &Delivery) -> Result<Value> {
         self.request(
