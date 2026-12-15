@@ -202,7 +202,10 @@ python3 team_patch.py /path/to/team.json --check
 python3 team_patch.py /path/to/team.json
 ```
 
-The launcher clones a clean local Git repo for each task. Start with a
+`--check` validates every task's tracked-file allowlist against the current
+commit without launching peers or testing provider login. A normal run also
+validates the full plan before starting the first task. The launcher clones
+a clean local Git repo for each task. Start with a
 small plain-text change and an explicit tracked-file allowlist. Model tools
 can read and replace exact text in that allowlist, inspect the diff, run one
 operator-approved check, and record review of the exact digest. An editor

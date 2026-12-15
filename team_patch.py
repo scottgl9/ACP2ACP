@@ -45,10 +45,45 @@ def preflight(config, cli):
         for key in profile.get("require_env", []):
             if not (profile.get("environment",{}).get(key) or os.environ.get(key)):
                 missing.append(f"{name}: required environment variable {key} is absent")
-    for task in config["tasks"]:
-        if task["lead"] not in names:
-            missing.append(f"{task['lead']}: task lead is not configured")
     return missing
+
+def validate_files(files, repo, base, binary):
+    if not isinstance(files, list) or not files:
+        raise ValueError("allowed_files must be a non-empty list")
+    for file in files:
+        if (not isinstance(file, str)
+                or not re.fullmatch(r"[a-zA-Z0-9_/-][a-zA-Z0-9_./-]{0,239}", file)
+                or any(not p or p.startswith(".") for p in file.split("/"))):
+            raise ValueError("unsafe file in allowlist")
+        entry = git(["--literal-pathspecs", "ls-tree", "-z", base, "--", file], repo, binary)
+        metadata, _, name = entry.removesuffix("\0").partition("\t")
+        if name != file or metadata.split()[:2] not in (["100644", "blob"], ["100755", "blob"]):
+            raise ValueError(f"allowlisted file must be a normal tracked file: {file}")
+
+def validate_plan(config, original, binary):
+    tasks = config["tasks"]
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("configure at least one task")
+    if (not original.is_dir() or
+            Path(git(["rev-parse", "--show-toplevel"], original, binary)).resolve() != original):
+        raise ValueError("repo must be the root of a local Git working tree")
+    base = git(["rev-parse", "--verify", "HEAD^{commit}"], original, binary)
+    for index, task in enumerate(tasks, 1):
+        try:
+            if not isinstance(task, dict):
+                raise ValueError("expected a task object")
+            lead = task.get("lead")
+            if not isinstance(lead, str) or lead not in config["peers"]:
+                raise ValueError(f"{lead}: task lead is not configured")
+            if not isinstance(task.get("brief"), str) or not task["brief"].strip():
+                raise ValueError("brief must be non-empty text")
+            ttl = task.get("ttl_seconds", 900)
+            if type(ttl) is not int or not 60 <= ttl <= 86400:
+                raise ValueError("ttl_seconds must be an integer from 60 to 86400")
+            validate_files(task.get("allowed_files"), original, base, binary)
+        except ValueError as error:
+            raise ValueError(f"task {index}: {error}") from error
+    return base
 
 def export_audit(db, key, dest):
     con=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)
@@ -85,7 +120,7 @@ def patch_prompt(brief, peer_count):
         "Tell the requester the final digest and any missing evidence."
     )
 
-def team_task(config, task, cli, output):
+def team_task(config, task, cli, output, expected_base):
     # Unix socket lives in a private short directory. Nothing in the source
     # repo, user native profile, or Git remote is changed by this launcher.
     run=Path(tempfile.mkdtemp(prefix="patch-",dir=output)).resolve()
@@ -97,14 +132,10 @@ def team_task(config, task, cli, output):
     workspace.chmod(0o700)
     git(["remote","remove","origin"],workspace,g)
     base=git(["rev-parse","HEAD"],workspace,g)
+    if base != expected_base:
+        raise RuntimeError("input HEAD changed after preflight; recheck the plan before running")
     files=task["allowed_files"]
-    for file in files:
-        validate=re.fullmatch(r"[a-zA-Z0-9_/-][a-zA-Z0-9_./-]{0,239}",file)
-        if not validate or any(not p or p.startswith(".") for p in file.split("/")):
-            raise ValueError("unsafe file in allowlist")
-        mode=git(["ls-files","--stage","--",file],workspace,g).split()
-        if not mode or mode[0] not in ("100644","100755"):
-            raise ValueError(f"allowlisted file must be a normal tracked file: {file}")
+    validate_files(files, workspace, base, g)
     task_id=str(uuid.uuid4())
     spec=run/"proposal.json"
     save(spec,dict(request_id=task_id,workspace=str(workspace),base=base,paths=files,git=g,
@@ -162,8 +193,6 @@ def team_task(config, task, cli, output):
             start(["agent",str(socket),name,keys[name],str(run/name),str(native)],name,
                   {**os.environ,**overrides})
         ttl=task.get("ttl_seconds",900)
-        if not 60<=ttl<=86400:
-            raise ValueError("task ttl_seconds must be 60–86400")
         prompt=patch_prompt(task["brief"], len(labels))
         r=call(["send",str(socket),requester,keys[requester]],json.dumps(dict(message_id=task_id,
             conversation_id=task_id,recipient=task["lead"],kind="request",text=prompt,
@@ -207,12 +236,17 @@ def main():
     missing=preflight(config,cli)
     if missing:
         parser.error("; ".join(missing))
+    original=Path(config["repo"]).expanduser().resolve()
+    try:
+        base=validate_plan(config,original,executable(config["git"]))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
     if args.check:
-        print("Executables and required environment variables are present; provider login not verified.")
+        print(f"Validated {len(config['tasks'])} task(s) at {base}; executables and "
+              "required environment variables are present; provider login not verified.")
         return
     if not config["check"].get("approved_in_isolated_environment"):
         parser.error("explicitly approve the test command and isolate its execution before starting")
-    original=Path(config["repo"]).expanduser().resolve()
     output=Path(config["output"]).expanduser().resolve()
     if original==output or original in output.parents:
         parser.error("the output directory must not be inside the input repo")
@@ -222,7 +256,7 @@ def main():
     if git(["status","--porcelain","--untracked-files=no"],original,executable(config["git"])):
         parser.error("commit or stash tracked changes in the input repo before cloning")
     for task in config["tasks"]:
-        team_task(config,task,cli,output)
+        team_task(config,task,cli,output,base)
 
 if __name__=="__main__":
     main()
