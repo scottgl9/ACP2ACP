@@ -810,6 +810,7 @@ fn task_receipt_is_visible_only_to_its_original_requester() -> Result<()> {
     let receipt = o.task_receipt("writer", &d.message_id, at)?;
     assert_eq!(receipt["delivery_state"], "accepted");
     assert_eq!(receipt["updates"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["milestones"], json!(["accepted"]));
     assert!(receipt.get("text").is_none());
     let mut last = msg("terminal", "writer", at);
     last.kind = Kind::Reply;

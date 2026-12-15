@@ -1,0 +1,11 @@
+{
+  "socket": "/path/to/acp-router/router.sock",
+  "requester": "human",
+  "request_id": "REPLACE_WITH_ACP_REQUEST_ID",
+  "requester_token_file": "/path/to/private/requester.key",
+  "workboard_bin": "/path/to/soulsteads-workboard",
+  "workboard_db": "/path/to/workboard.sqlite3",
+  "workboard_key_file": "/path/to/private/workboard-mirror.key",
+  "issue_key": "TEAM-17",
+  "state_dir": "/path/to/private/acp-workboard-mirror"
+}

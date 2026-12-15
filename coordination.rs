@@ -388,6 +388,18 @@ impl Inbox {
     }
 }
 
+fn notice_id(owner: &str, d: &Delivery, round: u8, kind: &str) -> Result<String> {
+    let key = serde_json::to_string(&(
+        owner,
+        &d.sender,
+        &d.message.message_id,
+        &d.message.conversation_id,
+        round,
+        kind,
+    ))?;
+    Ok(format!("update-{}", &store::verifier(&key)[..55]))
+}
+
 pub(crate) fn enqueue_notice(
     c: &Connection,
     owner: &str,
@@ -397,16 +409,8 @@ pub(crate) fn enqueue_notice(
     text: String,
 ) -> Result<()> {
     // Save receipts with stable IDs in the same transaction as the state.
-    let key = serde_json::to_string(&(
-        owner,
-        &d.sender,
-        &d.message.message_id,
-        &d.message.conversation_id,
-        round,
-        kind,
-    ))?;
     let m = Message {
-        message_id: format!("update-{}", &store::verifier(&key)[..55]),
+        message_id: notice_id(owner, d, round, kind)?,
         conversation_id: d.message.conversation_id.clone(),
         reply_to: Some(d.message.message_id.clone()),
         delegated_from: None,
@@ -444,7 +448,52 @@ impl RouterStore {
           AND json_extract(envelope,'$.message.reply_to')=?4
           AND json_extract(envelope,'$.message.kind') IN('reply','update') ORDER BY rowid DESC LIMIT 8")?;
         let mut updates = Vec::new();
-        let mut final_delivered = None;
+        let final_delivered: Option<bool> = c.query_row(
+            "SELECT max(accepted) FROM routed WHERE sender=?1 AND recipient=?2
+              AND json_extract(envelope,'$.message.conversation_id')=?3
+              AND json_extract(envelope,'$.message.reply_to')=?4
+              AND json_extract(envelope,'$.message.kind')='reply'",
+            params![
+                root.message.recipient,
+                owner,
+                root.message.conversation_id,
+                id
+            ],
+            |r| r.get(0),
+        )?;
+        let mut milestones = Vec::new();
+        if accepted {
+            milestones.push("accepted".to_string());
+        }
+        // Match known runner notice IDs, not model-authored update bodies.
+        // Separate indexed lookups avoid losing milestones behind chat traffic.
+        for round in 0..=MAX_WAITS {
+            for (notice, label) in [("waiting", "checkpoint"), ("attention", "attention")] {
+                let mid = notice_id(&root.message.recipient, &root, round, notice)?;
+                if c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM routed WHERE sender=?1 AND id=?2 AND recipient=?3
+                    AND json_extract(envelope,'$.message.reply_to')=?4
+                    AND json_extract(envelope,'$.message.conversation_id')=?5
+                    AND json_extract(envelope,'$.message.kind')='update')",
+                    params![
+                        root.message.recipient,
+                        mid,
+                        owner,
+                        id,
+                        root.message.conversation_id
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    milestones.push(format!("{label}-{}", round + 1));
+                }
+            }
+        }
+        if final_delivered == Some(true) {
+            milestones.push("reply-delivered".into());
+        } else if root.message.expires_at <= at {
+            milestones.push("expired".into());
+        }
+
         for row in q.query_map(
             params![
                 root.message.recipient,
@@ -454,11 +503,9 @@ impl RouterStore {
             ],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
         )? {
-            let (body, observed) = row?;
+            let (body, _) = row?;
             let d: Delivery = serde_json::from_str(&body)?;
-            if d.message.kind == Kind::Reply {
-                final_delivered.get_or_insert(observed);
-            } else {
+            if d.message.kind == Kind::Update {
                 updates.push(d.message.text);
             }
         }
@@ -472,7 +519,7 @@ impl RouterStore {
         Ok(
             serde_json::json!({"request_id":id,"coordinator":root.message.recipient,
             "conversation_id":root.message.conversation_id,"expires_at":root.message.expires_at,
-            "delivery_state":state,"updates":updates}),
+            "delivery_state":state,"updates":updates,"milestones":milestones}),
         )
     }
 }

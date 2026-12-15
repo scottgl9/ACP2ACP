@@ -22,6 +22,24 @@ jobs:
       - run: bash demo-four.sh
       - run: bash demo-coordinate.sh
       - run: bash demo-long-task.sh
+  workboard:
+    name: Real Workboard v0.4.0 milestone mirror
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: rustup toolchain install stable --profile minimal
+      - name: Install the checksum-pinned Workboard release
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' -fLsS https://github.com/soulsteads/soulsteads-agent-workboard/releases/download/v0.4.0/soulsteads-agent-workboard-linux-x86_64.tar.gz -o workboard.tar.gz
+          echo '11ad6b5d20bab68dd1f85ad1dba4a89c2d376a16102b830deaa69f59e1ad02f4  workboard.tar.gz' | sha256sum -c -
+          tar xzf workboard.tar.gz soulsteads-agent-workboard-linux-x86_64/soulsteads-workboard
+          echo "ACP2ACP_TEST_WORKBOARD_BIN=$RUNNER_TEMP/soulsteads-agent-workboard-linux-x86_64/soulsteads-workboard" >> "$GITHUB_ENV"
+      - run: rustup run stable cargo test --locked actual_workboard_comments_replay_without_changing_issue -- --ignored
+      - run: rustup run stable cargo build --locked
+      - run: bash demo-long-task.sh
   native-codex:
     name: Native Codex ACP session and MCP discovery
     runs-on: macos-latest

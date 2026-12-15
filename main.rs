@@ -1,4 +1,5 @@
 mod agent;
+mod workboard;
 #[cfg(not(unix))]
 compile_error!("ACP2ACP currently supports Unix only");
 use acp2acp::{
@@ -107,7 +108,7 @@ async fn serve(dir: PathBuf) -> Result<()> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp ask SOCKET PEER TOKEN_FILE RECIPIENT [--ttl-seconds N] < TASK.txt\n  acp2acp receipt SOCKET PEER TOKEN_FILE REQUEST_ID\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR\n  acp2acp work PEER INBOX_DIR\n  acp2acp run-once PEER INBOX_DIR WORKSPACE -- ABSOLUTE_HARNESS [ARGS...]\n  acp2acp publish SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp agent SOCKET PEER TOKEN_FILE INBOX_DIR PROFILE.json"
+    "Usage:\n  acp2acp serve ROUTER_DIR\n  acp2acp hash-token < TOKEN_FILE\n  acp2acp list SOCKET PEER TOKEN_FILE\n  acp2acp ask SOCKET PEER TOKEN_FILE RECIPIENT [--ttl-seconds N] < TASK.txt\n  acp2acp receipt SOCKET PEER TOKEN_FILE REQUEST_ID\n  acp2acp workboard-sync CONFIG.json [--watch]\n  acp2acp send SOCKET PEER TOKEN_FILE < MESSAGE.json\n  acp2acp listen SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp inbox PEER INBOX_DIR\n  acp2acp work PEER INBOX_DIR\n  acp2acp run-once PEER INBOX_DIR WORKSPACE -- ABSOLUTE_HARNESS [ARGS...]\n  acp2acp publish SOCKET PEER TOKEN_FILE INBOX_DIR\n  acp2acp agent SOCKET PEER TOKEN_FILE INBOX_DIR PROFILE.json"
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -164,6 +165,8 @@ async fn main() -> Result<()> {
                 serde_json::json!({"coordinator":recipient,"conversation_id":id,"receipt":receipt})
             );
         }
+        ["workboard-sync", file] => workboard::sync(Path::new(file), false).await?,
+        ["workboard-sync", file, "--watch"] => workboard::sync(Path::new(file), true).await?,
         ["receipt", socket, peer, token, id] => {
             let t = secret(Path::new(token))?;
             let p =
