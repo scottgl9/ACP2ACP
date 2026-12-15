@@ -20,3 +20,16 @@ jobs:
       - run: rustup run stable cargo build --locked
       - run: bash demo.sh
       - run: bash demo-four.sh
+  native-codex:
+    name: Native Codex ACP with a loopback model
+    runs-on: macos-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Install the pinned ACP adapter in temporary storage
+        run: npm install --ignore-scripts --prefix "$RUNNER_TEMP/acp2acp-native" @agentclientprotocol/codex-acp@2.15.0
+      - name: Run only against a loopback model and a fixture MCP tool
+        run: python3 native-codex-smoke.py "$RUNNER_TEMP/acp2acp-native/node_modules/.bin/codex-acp"
